@@ -28,8 +28,9 @@ use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_L
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DestroyIcon, EnumChildWindows, EnumWindows, GetClassNameW,
     GetForegroundWindow, GetIconInfo, GetShellWindow, GetWindow, GetWindowLongW,
-    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
-    ShowWindow, GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, SW_RESTORE, SW_SHOW, WS_EX_TOOLWINDOW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, SW_RESTORE, SW_SHOW,
+    WS_EX_TOOLWINDOW,
 };
 
 pub fn spawn_app(path: &str) -> Result<(), String> {
@@ -318,7 +319,7 @@ fn get_window_process_exe(hwnd: HWND) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn get_window_class(hwnd: HWND) -> String {
+pub(crate) fn get_window_class(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
     if len <= 0 {
@@ -326,6 +327,32 @@ fn get_window_class(hwnd: HWND) -> String {
     } else {
         String::from_utf16_lossy(&buf[..len as usize])
     }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn get_foreground_window_info() -> Option<(String, String, String)> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        return None;
+    }
+
+    let exe_name = resolve_window_exe(hwnd)?;
+    let class_name = get_window_class(hwnd);
+
+    let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+    let title = if title_len > 0 {
+        let mut buf = vec![0u16; (title_len + 1) as usize];
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if copied > 0 {
+            String::from_utf16_lossy(&buf[..copied as usize])
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    Some((exe_name, class_name, title))
 }
 
 #[cfg(target_os = "windows")]

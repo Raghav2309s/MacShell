@@ -1,14 +1,64 @@
+mod metrics;
 mod pinned;
 mod win32;
 
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, Position};
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, Size};
 use tauri_plugin_dialog::DialogExt;
+
+const MENUBAR_HEIGHT: u32 = 34;
 
 #[tauri::command]
 fn launch_app(path: String) -> Result<(), String> {
     win32::spawn_app(&path)
+}
+
+#[tauri::command]
+fn set_menubar_height(app: AppHandle, height: u32) -> Result<(), String> {
+    let window = app
+        .get_webview_window("menubar")
+        .ok_or_else(|| "menubar window not found".to_string())?;
+
+    let clamped_height = height.clamp(MENUBAR_HEIGHT, 420);
+    if let Ok(Some(monitor)) = window
+        .current_monitor()
+        .or_else(|_| window.primary_monitor())
+    {
+        let scale_factor = monitor.scale_factor();
+        let width = monitor.size().width;
+        let phys_height = (clamped_height as f64 * scale_factor).round() as u32;
+        window
+            .set_size(Size::Physical(PhysicalSize::new(width, phys_height)))
+            .map_err(|e| format!("Failed to resize menubar window: {e}"))?;
+    }
+
+    Ok(())
+}
+
+fn position_menubar_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let monitor = match window.primary_monitor()? {
+        Some(m) => Some(m),
+        None => window.current_monitor()?,
+    };
+
+    if let Some(monitor) = monitor {
+        let scale_factor = monitor.scale_factor();
+        let monitor_pos = monitor.position();
+        let monitor_size = monitor.size();
+        let bar_height = (MENUBAR_HEIGHT as f64 * scale_factor).round() as u32;
+
+        window.set_position(Position::Physical(PhysicalPosition::new(
+            monitor_pos.x,
+            monitor_pos.y,
+        )))?;
+        window.set_size(Size::Physical(PhysicalSize::new(
+            monitor_size.width,
+            bar_height,
+        )))?;
+    }
+
+    Ok(())
 }
 
 fn position_dock_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
@@ -19,6 +69,7 @@ fn position_dock_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
 
     if let Some(monitor) = monitor {
         let scale_factor = monitor.scale_factor();
+        let monitor_pos = monitor.position();
         let work_area = monitor.work_area();
 
         let window_size = match window.outer_size() {
@@ -29,12 +80,16 @@ fn position_dock_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
             ),
         };
 
+        let menubar_bottom = monitor_pos.y + (MENUBAR_HEIGHT as f64 * scale_factor).round() as i32;
+        let top_safe_y = work_area.position.y.max(menubar_bottom);
         let bottom_offset = (10.0 * scale_factor).round() as i32;
+
         let x =
             work_area.position.x + ((work_area.size.width as i32 - window_size.width as i32) / 2);
-        let y = work_area.position.y + work_area.size.height as i32
+        let desired_y = work_area.position.y + work_area.size.height as i32
             - window_size.height as i32
             - bottom_offset;
+        let y = desired_y.max(top_safe_y);
 
         window.set_position(Position::Physical(PhysicalPosition::new(x, y)))?;
     }
@@ -125,20 +180,26 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            if let Some(window) = app.get_webview_window("main") {
-                position_dock_window(&window)?;
+            if let Some(menubar_window) = app.get_webview_window("menubar") {
+                position_menubar_window(&menubar_window)?;
+            }
+            if let Some(main_window) = app.get_webview_window("main") {
+                position_dock_window(&main_window)?;
             }
             setup_tray(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             launch_app,
+            set_menubar_height,
             win32::get_exe_icon,
             win32::get_running_apps,
             win32::focus_or_launch_app,
             pinned::get_pinned_apps,
             pinned::add_pinned_app,
-            pinned::remove_pinned_app
+            pinned::remove_pinned_app,
+            metrics::get_system_metrics,
+            metrics::get_active_app_name
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

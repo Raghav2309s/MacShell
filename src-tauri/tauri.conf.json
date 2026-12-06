@@ -22,6 +22,20 @@
         "skipTaskbar": true,
         "resizable": false,
         "shadow": false
+      },
+      {
+        "label": "menubar",
+        "title": "MacShell Menu Bar",
+        "x": 0,
+        "y": 0,
+        "width": 1920,
+        "height": 34,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "shadow": false
       }
     ],
     "security": {
