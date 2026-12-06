@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   motion,
   useMotionValue,
@@ -9,114 +11,85 @@ import {
 } from "framer-motion";
 import {
   Activity,
+  AppWindow,
   Calculator,
   FileText,
   FolderOpen,
   Globe,
   Palette,
+  Plus,
   Settings,
   Terminal,
+  Trash2,
   type LucideIcon,
 } from "lucide-react";
 
-export interface DockAppItem {
-  id: string;
+export interface PinnedAppRecord {
   name: string;
   path: string;
-  processNames: string[];
+}
+
+interface FallbackVisual {
   icon: LucideIcon;
   gradient: string;
 }
 
-const DEFAULT_PINNED_APPS: DockAppItem[] = [
-  {
-    id: "explorer",
-    name: "File Explorer",
-    path: "explorer.exe",
-    processNames: ["explorer.exe"],
-    icon: FolderOpen,
-    gradient: "from-sky-400 to-blue-600",
-  },
-  {
-    id: "edge",
-    name: "Microsoft Edge",
-    path: "msedge.exe",
-    processNames: ["msedge.exe"],
-    icon: Globe,
-    gradient: "from-cyan-400 to-indigo-600",
-  },
-  {
-    id: "terminal",
-    name: "Terminal",
-    path: "wt.exe",
-    processNames: ["wt.exe", "windowsterminal.exe"],
-    icon: Terminal,
-    gradient: "from-zinc-700 to-zinc-900",
-  },
-  {
-    id: "notepad",
-    name: "Notepad",
-    path: "notepad.exe",
-    processNames: ["notepad.exe"],
-    icon: FileText,
-    gradient: "from-amber-300 to-orange-500",
-  },
-  {
-    id: "calculator",
-    name: "Calculator",
-    path: "calc.exe",
-    processNames: ["calc.exe", "calculatorapp.exe", "calculator.exe"],
-    icon: Calculator,
-    gradient: "from-emerald-400 to-teal-600",
-  },
-  {
-    id: "paint",
-    name: "Paint",
-    path: "mspaint.exe",
-    processNames: ["mspaint.exe"],
-    icon: Palette,
-    gradient: "from-pink-400 to-rose-600",
-  },
-  {
-    id: "taskmgr",
-    name: "Task Manager",
-    path: "taskmgr.exe",
-    processNames: ["taskmgr.exe"],
-    icon: Activity,
-    gradient: "from-violet-400 to-purple-600",
-  },
-  {
-    id: "settings",
-    name: "Settings",
-    path: "ms-settings:",
-    processNames: ["systemsettings.exe"],
-    icon: Settings,
-    gradient: "from-slate-400 to-slate-600",
-  },
-];
+const FALLBACK_VISUALS: Record<string, FallbackVisual> = {
+  "explorer.exe": { icon: FolderOpen, gradient: "from-sky-400 to-blue-600" },
+  "msedge.exe": { icon: Globe, gradient: "from-cyan-400 to-indigo-600" },
+  "wt.exe": { icon: Terminal, gradient: "from-zinc-700 to-zinc-900" },
+  "notepad.exe": { icon: FileText, gradient: "from-amber-300 to-orange-500" },
+  "calc.exe": { icon: Calculator, gradient: "from-emerald-400 to-teal-600" },
+  "mspaint.exe": { icon: Palette, gradient: "from-pink-400 to-rose-600" },
+  "taskmgr.exe": { icon: Activity, gradient: "from-violet-400 to-purple-600" },
+  "ms-settings:": { icon: Settings, gradient: "from-slate-400 to-slate-600" },
+};
+
+const DEFAULT_FALLBACK: FallbackVisual = {
+  icon: AppWindow,
+  gradient: "from-indigo-400 to-blue-600",
+};
 
 const BASE_ICON_SIZE = 42;
 const MAX_ICON_SIZE = 60;
 const MAGNIFY_RANGE = 135;
 const SYNC_INTERVAL_MS = 1500;
 
-interface DockIconProps {
-  app: DockAppItem;
-  iconDataUrl?: string;
-  mouseX: MotionValue<number>;
-  isActive: boolean;
-  onActivate: (app: DockAppItem) => void;
+function getExeFilename(appPath: string): string {
+  const normalized = appPath.trim().toLowerCase();
+  const parts = normalized.split(/[/\\]/);
+  return parts[parts.length - 1] || normalized;
 }
 
-function DockIcon({
-  app,
-  iconDataUrl,
-  mouseX,
-  isActive,
-  onActivate,
-}: DockIconProps) {
+function getProcessCandidates(appPath: string): string[] {
+  const normalized = appPath.trim().toLowerCase();
+  if (normalized === "ms-settings:") {
+    return ["systemsettings.exe"];
+  }
+  const exe = getExeFilename(normalized);
+  if (exe === "wt.exe" || exe === "wt") {
+    return ["wt.exe", "windowsterminal.exe"];
+  }
+  if (exe === "calc.exe" || exe === "calc") {
+    return ["calc.exe", "calculatorapp.exe", "calculator.exe"];
+  }
+  return exe.endsWith(".exe") ? [exe] : [exe, `${exe}.exe`];
+}
+
+function getFallbackVisual(appPath: string): FallbackVisual {
+  const key = appPath.trim().toLowerCase();
+  const exe = getExeFilename(key);
+  return FALLBACK_VISUALS[key] ?? FALLBACK_VISUALS[exe] ?? DEFAULT_FALLBACK;
+}
+
+function deriveAppName(filePath: string): string {
+  const fileName = filePath.split(/[/\\]/).pop() ?? filePath;
+  const stem = fileName.replace(/\.exe$/i, "").trim();
+  return stem || "Pinned App";
+}
+
+function useDockMagnification(mouseX: MotionValue<number>) {
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const [hovered, setHovered] = useState(false);
 
   const distance = useTransform(mouseX, (cursorX) => {
     const bounds = buttonRef.current?.getBoundingClientRect();
@@ -136,12 +109,57 @@ function DockIcon({
     damping: 14,
   });
 
-  const fallbackIconSize = useTransform(size, (s) => Math.round(s * 0.52));
-  const Icon = app.icon;
+  const innerIconSize = useTransform(size, (s) => Math.round(s * 0.52));
+
+  return { buttonRef, size, innerIconSize };
+}
+
+interface DockIconProps {
+  app: PinnedAppRecord;
+  iconDataUrl?: string;
+  mouseX: MotionValue<number>;
+  isActive: boolean;
+  isMenuOpen: boolean;
+  onActivate: (app: PinnedAppRecord) => void;
+  onOpenMenu: (app: PinnedAppRecord) => void;
+  onUnpin: (app: PinnedAppRecord) => void;
+}
+
+function DockIcon({
+  app,
+  iconDataUrl,
+  mouseX,
+  isActive,
+  isMenuOpen,
+  onActivate,
+  onOpenMenu,
+  onUnpin,
+}: DockIconProps) {
+  const { buttonRef, size, innerIconSize } = useDockMagnification(mouseX);
+  const [hovered, setHovered] = useState(false);
+
+  const fallback = getFallbackVisual(app.path);
+  const FallbackIcon = fallback.icon;
 
   return (
     <div className="relative flex flex-col items-center">
-      {hovered && (
+      {isMenuOpen && (
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          className="absolute -top-9 z-30 flex items-center rounded-lg border border-white/20 bg-neutral-900/90 p-0.5 shadow-xl backdrop-blur-xl"
+        >
+          <button
+            type="button"
+            onClick={() => onUnpin(app)}
+            className="flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-[11px] font-medium text-red-300 transition-colors hover:bg-red-500/20 hover:text-red-200 focus:outline-none"
+          >
+            <Trash2 className="h-3 w-3" />
+            <span>Unpin</span>
+          </button>
+        </div>
+      )}
+
+      {hovered && !isMenuOpen && (
         <motion.span
           initial={{ opacity: 0, y: 4 }}
           animate={{ opacity: 1, y: 0 }}
@@ -155,18 +173,21 @@ function DockIcon({
       <motion.button
         ref={buttonRef}
         type="button"
-        aria-label={
-          isActive ? `Focus ${app.name}` : `Launch ${app.name}`
-        }
+        aria-label={isActive ? `Focus ${app.name}` : `Launch ${app.name}`}
         style={{ width: size, height: size }}
         whileTap={{ scale: 0.9 }}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
         onClick={() => onActivate(app)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenMenu(app);
+        }}
         className={
           iconDataUrl
             ? "group relative flex cursor-pointer items-center justify-center rounded-xl bg-white/10 shadow-[0_4px_12px_rgba(0,0,0,0.3)] ring-1 ring-white/20 transition-shadow hover:bg-white/20 hover:ring-white/40 focus:outline-none"
-            : `group relative flex cursor-pointer items-center justify-center rounded-xl bg-gradient-to-br ${app.gradient} shadow-[0_4px_12px_rgba(0,0,0,0.35)] ring-1 ring-white/25 transition-shadow hover:ring-white/45 focus:outline-none`
+            : `group relative flex cursor-pointer items-center justify-center rounded-xl bg-gradient-to-br ${fallback.gradient} shadow-[0_4px_12px_rgba(0,0,0,0.35)] ring-1 ring-white/25 transition-shadow hover:ring-white/45 focus:outline-none`
         }
       >
         {iconDataUrl ? (
@@ -178,10 +199,10 @@ function DockIcon({
           />
         ) : (
           <motion.span
-            style={{ width: fallbackIconSize, height: fallbackIconSize }}
+            style={{ width: innerIconSize, height: innerIconSize }}
             className="flex items-center justify-center text-white drop-shadow-sm"
           >
-            <Icon className="h-full w-full" strokeWidth={2} />
+            <FallbackIcon className="h-full w-full" strokeWidth={2} />
           </motion.span>
         )}
       </motion.button>
@@ -199,10 +220,59 @@ function DockIcon({
   );
 }
 
+interface PinAppButtonProps {
+  mouseX: MotionValue<number>;
+  onPinClick: () => void;
+}
+
+function PinAppButton({ mouseX, onPinClick }: PinAppButtonProps) {
+  const { buttonRef, size, innerIconSize } = useDockMagnification(mouseX);
+  const [hovered, setHovered] = useState(false);
+
+  return (
+    <div className="relative flex flex-col items-center">
+      {hovered && (
+        <motion.span
+          initial={{ opacity: 0, y: 4 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.12 }}
+          className="pointer-events-none absolute -top-6 whitespace-nowrap rounded-md border border-white/15 bg-neutral-900/85 px-2 py-0.5 text-[11px] font-medium leading-4 text-white/95 shadow-md backdrop-blur-md"
+        >
+          Pin App
+        </motion.span>
+      )}
+
+      <motion.button
+        ref={buttonRef}
+        type="button"
+        aria-label="Pin application"
+        style={{ width: size, height: size }}
+        whileTap={{ scale: 0.9 }}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        onClick={onPinClick}
+        className="group relative flex cursor-pointer items-center justify-center rounded-xl border border-dashed border-white/30 bg-white/10 text-white/85 shadow-[0_4px_12px_rgba(0,0,0,0.22)] transition-colors hover:border-white/55 hover:bg-white/20 hover:text-white focus:outline-none"
+      >
+        <motion.span
+          style={{ width: innerIconSize, height: innerIconSize }}
+          className="flex items-center justify-center"
+        >
+          <Plus className="h-full w-full" strokeWidth={2.2} />
+        </motion.span>
+      </motion.button>
+
+      <div className="mt-1 h-1.5" />
+    </div>
+  );
+}
+
 export function Dock() {
   const mouseX = useMotionValue(Infinity);
-  const [iconsById, setIconsById] = useState<Record<string, string>>({});
+  const [pinnedApps, setPinnedApps] = useState<PinnedAppRecord[]>([]);
+  const [iconsByPath, setIconsByPath] = useState<Record<string, string>>({});
   const [runningApps, setRunningApps] = useState<Set<string>>(() => new Set());
+  const [contextMenuPath, setContextMenuPath] = useState<string | null>(null);
+  const attemptedIconsRef = useRef<Set<string>>(new Set());
 
   const syncRunningApps = useCallback(async () => {
     try {
@@ -216,14 +286,53 @@ export function Dock() {
   useEffect(() => {
     let cancelled = false;
 
-    async function loadIcons() {
+    async function loadPinnedApps() {
+      try {
+        const apps = await invoke<PinnedAppRecord[]>("get_pinned_apps");
+        if (!cancelled) {
+          setPinnedApps(apps);
+        }
+      } catch (error) {
+        console.error("Failed to load pinned apps:", error);
+      }
+    }
+
+    void loadPinnedApps();
+
+    const unlistenPromise = listen<PinnedAppRecord[]>(
+      "pinned-apps-updated",
+      (event) => {
+        if (!cancelled) {
+          setPinnedApps(event.payload);
+        }
+      },
+    );
+
+    return () => {
+      cancelled = true;
+      void unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const missing = pinnedApps.filter(
+      (app) => !attemptedIconsRef.current.has(app.path),
+    );
+    if (missing.length === 0) return;
+
+    for (const app of missing) {
+      attemptedIconsRef.current.add(app.path);
+    }
+
+    async function fetchMissingIcons() {
       const entries = await Promise.all(
-        DEFAULT_PINNED_APPS.map(async (app) => {
+        missing.map(async (app) => {
           try {
             const dataUrl = await invoke<string>("get_exe_icon", {
               path: app.path,
             });
-            return [app.id, dataUrl] as const;
+            return [app.path, dataUrl] as const;
           } catch {
             return null;
           }
@@ -232,21 +341,24 @@ export function Dock() {
 
       if (cancelled) return;
 
-      const nextIcons: Record<string, string> = {};
+      const resolved: Record<string, string> = {};
       for (const entry of entries) {
         if (entry) {
-          nextIcons[entry[0]] = entry[1];
+          resolved[entry[0]] = entry[1];
         }
       }
-      setIconsById(nextIcons);
+
+      if (Object.keys(resolved).length > 0) {
+        setIconsByPath((prev) => ({ ...prev, ...resolved }));
+      }
     }
 
-    void loadIcons();
+    void fetchMissingIcons();
 
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [pinnedApps]);
 
   useEffect(() => {
     void syncRunningApps();
@@ -259,7 +371,28 @@ export function Dock() {
     };
   }, [syncRunningApps]);
 
-  async function handleActivate(app: DockAppItem) {
+  useEffect(() => {
+    if (!contextMenuPath) return;
+
+    const closeMenu = () => setContextMenuPath(null);
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        closeMenu();
+      }
+    };
+
+    window.addEventListener("mousedown", closeMenu);
+    window.addEventListener("blur", closeMenu);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", closeMenu);
+      window.removeEventListener("blur", closeMenu);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [contextMenuPath]);
+
+  async function handleActivate(app: PinnedAppRecord) {
+    setContextMenuPath(null);
     try {
       await invoke("focus_or_launch_app", { path: app.path });
       window.setTimeout(() => {
@@ -270,29 +403,77 @@ export function Dock() {
     }
   }
 
+  async function handlePinApp() {
+    setContextMenuPath(null);
+    try {
+      const selected = await open({
+        title: "Pin Application to MacShell",
+        multiple: false,
+        directory: false,
+        filters: [{ name: "Executable Files", extensions: ["exe"] }],
+      });
+      if (typeof selected === "string" && selected.trim()) {
+        const name = deriveAppName(selected);
+        const updated = await invoke<PinnedAppRecord[]>("add_pinned_app", {
+          name,
+          path: selected,
+        });
+        setPinnedApps(updated);
+      }
+    } catch (error) {
+      console.error("Failed to pin application:", error);
+    }
+  }
+
+  async function handleUnpinApp(app: PinnedAppRecord) {
+    setContextMenuPath(null);
+    try {
+      const updated = await invoke<PinnedAppRecord[]>("remove_pinned_app", {
+        path: app.path,
+      });
+      setPinnedApps(updated);
+    } catch (error) {
+      console.error(`Failed to unpin ${app.name}:`, error);
+    }
+  }
+
   return (
-    <div className="flex h-full w-full items-end justify-center pb-1">
+    <div className="flex h-full w-full items-end justify-center pb-2">
       <nav
         aria-label="Application Dock"
         onMouseMove={(e) => mouseX.set(e.clientX)}
         onMouseLeave={() => mouseX.set(Infinity)}
         className="backdrop-blur-xl bg-white/15 border border-white/20 rounded-2xl flex h-[58px] items-end gap-2.5 px-3 pt-1.5 pb-1 shadow-[0_8px_32px_rgba(0,0,0,0.3)]"
       >
-        {DEFAULT_PINNED_APPS.map((app) => {
-          const isActive = app.processNames.some((proc) =>
+        {pinnedApps.map((app) => {
+          const isActive = getProcessCandidates(app.path).some((proc) =>
             runningApps.has(proc),
           );
           return (
             <DockIcon
-              key={app.id}
+              key={app.path}
               app={app}
-              iconDataUrl={iconsById[app.id]}
+              iconDataUrl={iconsByPath[app.path]}
               mouseX={mouseX}
               isActive={isActive}
+              isMenuOpen={contextMenuPath === app.path}
               onActivate={handleActivate}
+              onOpenMenu={(target) =>
+                setContextMenuPath((prev) =>
+                  prev === target.path ? null : target.path,
+                )
+              }
+              onUnpin={handleUnpinApp}
             />
           );
         })}
+
+        <div
+          aria-hidden="true"
+          className="mx-0.5 mb-2.5 h-7 w-px shrink-0 bg-white/20"
+        />
+
+        <PinAppButton mouseX={mouseX} onPinClick={handlePinApp} />
       </nav>
     </div>
   );
