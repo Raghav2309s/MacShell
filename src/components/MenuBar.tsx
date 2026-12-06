@@ -3,7 +3,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AnimatePresence, motion } from "framer-motion";
 import {
-  Activity,
   ArrowDown,
   Battery,
   BatteryCharging,
@@ -63,7 +62,6 @@ export function MenuBar() {
   const [metrics, setMetrics] = useState<SystemMetrics>(INITIAL_METRICS);
   const [clock, setClock] = useState<string>(() => formatMenuClock(new Date()));
   const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
-  const [controlCenterOpen, setControlCenterOpen] = useState(false);
   const [islandExpanded, setIslandExpanded] = useState(false);
   const [islandNotice, setIslandNotice] = useState<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
@@ -128,9 +126,7 @@ export function MenuBar() {
   // Expand the transparent menubar window only while overlays are open so clicks pass through below 34px at rest.
   useEffect(() => {
     let targetHeight = MENUBAR_BASE_HEIGHT;
-    if (controlCenterOpen) {
-      targetHeight = 270;
-    } else if (openMenu !== null) {
+    if (openMenu !== null) {
       targetHeight = 220;
     } else if (islandExpanded) {
       targetHeight = 148;
@@ -139,12 +135,11 @@ export function MenuBar() {
     void invoke("set_menubar_height", { height: targetHeight }).catch((err) => {
       console.error("Failed to resize menubar height:", err);
     });
-  }, [openMenu, controlCenterOpen, islandExpanded]);
+  }, [openMenu, islandExpanded]);
 
   useEffect(() => {
     const closeAll = () => {
       setOpenMenu(null);
-      setControlCenterOpen(false);
       setIslandExpanded(false);
     };
 
@@ -164,8 +159,15 @@ export function MenuBar() {
 
   const launchTarget = (path: string) => {
     setOpenMenu(null);
-    setControlCenterOpen(false);
     void invoke("focus_or_launch_app", { path });
+  };
+
+  const handleToggleControlCenter = () => {
+    setOpenMenu(null);
+    setIslandExpanded(false);
+    void invoke("toggle_control_center").catch((err) => {
+      console.error("Failed to toggle Control Center:", err);
+    });
   };
 
   const menus: Record<MenuKey, MenuItemAction[]> = {
@@ -201,7 +203,6 @@ export function MenuBar() {
         label: islandExpanded ? "Collapse Dynamic Island" : "Expand Dynamic Island",
         action: () => {
           setOpenMenu(null);
-          setControlCenterOpen(false);
           setIslandExpanded((prev) => !prev);
         },
       },
@@ -222,10 +223,7 @@ export function MenuBar() {
       },
       {
         label: "Control Center",
-        action: () => {
-          setOpenMenu(null);
-          setControlCenterOpen((prev) => !prev);
-        },
+        action: handleToggleControlCenter,
       },
     ],
     Help: [
@@ -241,7 +239,7 @@ export function MenuBar() {
 
   const menuKeys: MenuKey[] = ["File", "Edit", "View", "Window", "Help"];
 
-  const hasOverlays = openMenu !== null || controlCenterOpen || islandExpanded;
+  const hasOverlays = openMenu !== null || islandExpanded;
 
   return (
     <div
@@ -249,7 +247,6 @@ export function MenuBar() {
       onMouseDown={() => {
         if (hasOverlays) {
           setOpenMenu(null);
-          setControlCenterOpen(false);
           setIslandExpanded(false);
         }
       }}
@@ -265,7 +262,6 @@ export function MenuBar() {
             type="button"
             aria-label="MacShell"
             onClick={() => {
-              setControlCenterOpen(false);
               setOpenMenu(null);
               showIslandActivity(`Active: ${metrics.active_app_name}`, 2500);
             }}
@@ -286,7 +282,6 @@ export function MenuBar() {
                   <button
                     type="button"
                     onClick={() => {
-                      setControlCenterOpen(false);
                       setIslandExpanded(false);
                       setOpenMenu((prev) => (prev === key ? null : key));
                     }}
@@ -400,16 +395,8 @@ export function MenuBar() {
           <button
             type="button"
             aria-label="Toggle Control Center"
-            onClick={() => {
-              setOpenMenu(null);
-              setIslandExpanded(false);
-              setControlCenterOpen((prev) => !prev);
-            }}
-            className={`flex cursor-pointer items-center justify-center rounded-md p-1 transition-colors focus:outline-none ${
-              controlCenterOpen
-                ? "bg-white/25 text-white"
-                : "text-white/85 hover:bg-white/15 hover:text-white"
-            }`}
+            onClick={handleToggleControlCenter}
+            className="flex cursor-pointer items-center justify-center rounded-md p-1 text-white/85 transition-colors hover:bg-white/15 hover:text-white focus:outline-none"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
           </button>
@@ -429,7 +416,6 @@ export function MenuBar() {
           layout
           onClick={() => {
             setOpenMenu(null);
-            setControlCenterOpen(false);
             setIslandExpanded((prev) => !prev);
           }}
           transition={{ type: "spring", stiffness: 360, damping: 28 }}
@@ -505,76 +491,6 @@ export function MenuBar() {
           )}
         </motion.div>
       </div>
-
-      {/* Control Center Popover */}
-      <AnimatePresence>
-        {controlCenterOpen && (
-          <motion.div
-            initial={{ opacity: 0, y: -6, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -6, scale: 0.97 }}
-            transition={{ duration: 0.14 }}
-            onMouseDown={(e) => e.stopPropagation()}
-            className="absolute right-3 top-[40px] z-40 w-[272px] rounded-2xl border border-white/15 bg-neutral-900/90 p-3 text-xs text-white shadow-2xl backdrop-blur-2xl"
-          >
-            <div className="mb-2.5 flex items-center justify-between">
-              <span className="font-semibold text-white">Control Center</span>
-              <span className="text-[11px] text-white/50">Windows Live</span>
-            </div>
-
-            <div className="space-y-2.5">
-              <div className="rounded-xl bg-white/10 p-2.5">
-                <div className="mb-1 flex justify-between text-[11px]">
-                  <span className="text-white/75">CPU Utilization</span>
-                  <span className="font-semibold tabular-nums">
-                    {Math.round(metrics.cpu_percent)}%
-                  </span>
-                </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
-                  <div
-                    className="h-full rounded-full bg-emerald-400 transition-all duration-300"
-                    style={{ width: `${Math.min(100, metrics.cpu_percent)}%` }}
-                  />
-                </div>
-              </div>
-
-              <div className="rounded-xl bg-white/10 p-2.5">
-                <div className="mb-1 flex justify-between text-[11px]">
-                  <span className="text-white/75">Memory Usage</span>
-                  <span className="font-semibold tabular-nums">
-                    {Math.round(metrics.ram_percent)}%
-                  </span>
-                </div>
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/15">
-                  <div
-                    className="h-full rounded-full bg-violet-400 transition-all duration-300"
-                    style={{ width: `${Math.min(100, metrics.ram_percent)}%` }}
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => launchTarget("ms-settings:")}
-                  className="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-2 font-medium text-white/90 transition-colors hover:bg-white/20"
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  <span>Settings</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => launchTarget("taskmgr.exe")}
-                  className="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white/10 px-2.5 py-2 font-medium text-white/90 transition-colors hover:bg-white/20"
-                >
-                  <Activity className="h-3.5 w-3.5" />
-                  <span>Task Mgr</span>
-                </button>
-              </div>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
     </div>
   );
 }

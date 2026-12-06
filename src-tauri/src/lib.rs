@@ -1,13 +1,22 @@
+mod controls;
 mod metrics;
 mod pinned;
 mod win32;
 
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, Position, Size};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 const MENUBAR_HEIGHT: u32 = 34;
+
+static CC_LAST_BLUR_HIDE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn cc_last_blur_hide() -> &'static Mutex<Option<Instant>> {
+    CC_LAST_BLUR_HIDE.get_or_init(|| Mutex::new(None))
+}
 
 #[tauri::command]
 fn launch_app(path: String) -> Result<(), String> {
@@ -58,6 +67,73 @@ fn position_menubar_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
         )))?;
     }
 
+    Ok(())
+}
+
+fn position_control_center_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let monitor = match window.primary_monitor()? {
+        Some(m) => Some(m),
+        None => window.current_monitor()?,
+    };
+
+    if let Some(monitor) = monitor {
+        let scale_factor = monitor.scale_factor();
+        let monitor_pos = monitor.position();
+        let monitor_size = monitor.size();
+
+        let window_size = match window.outer_size() {
+            Ok(size) if size.width > 0 && size.height > 0 => size,
+            _ => PhysicalSize::new(
+                (340.0 * scale_factor).round() as u32,
+                (480.0 * scale_factor).round() as u32,
+            ),
+        };
+
+        let right_margin = (12.0 * scale_factor).round() as i32;
+        let top_y = monitor_pos.y + (38.0 * scale_factor).round() as i32;
+        let x = monitor_pos.x + monitor_size.width as i32 - window_size.width as i32 - right_margin;
+
+        window.set_position(Position::Physical(PhysicalPosition::new(x, top_y)))?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_control_center(app: AppHandle) -> Result<bool, String> {
+    let window = app
+        .get_webview_window("control-center")
+        .ok_or_else(|| "control-center window not found".to_string())?;
+
+    if window.is_visible().unwrap_or(false) {
+        let _ = window.hide();
+        return Ok(false);
+    }
+
+    // Avoid reopening immediately if blur auto-hide just hid it from clicking the MenuBar toggle.
+    if let Ok(mut guard) = cc_last_blur_hide().lock() {
+        if let Some(hidden_at) = guard.take() {
+            if hidden_at.elapsed() < Duration::from_millis(220) {
+                return Ok(false);
+            }
+        }
+    }
+
+    position_control_center_window(&window)
+        .map_err(|e| format!("Failed to position control-center: {e}"))?;
+    window
+        .show()
+        .map_err(|e| format!("Failed to show control-center: {e}"))?;
+    let _ = window.set_focus();
+    let _ = window.emit("control-center-opened", ());
+    Ok(true)
+}
+
+#[tauri::command]
+fn hide_control_center(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("control-center") {
+        let _ = window.hide();
+    }
     Ok(())
 }
 
@@ -186,12 +262,28 @@ pub fn run() {
             if let Some(main_window) = app.get_webview_window("main") {
                 position_dock_window(&main_window)?;
             }
+            if let Some(cc_window) = app.get_webview_window("control-center") {
+                let _ = position_control_center_window(&cc_window);
+                let cc_clone = cc_window.clone();
+                cc_window.on_window_event(move |event| {
+                    if let WindowEvent::Focused(false) = event {
+                        if cc_clone.is_visible().unwrap_or(false) {
+                            if let Ok(mut guard) = cc_last_blur_hide().lock() {
+                                *guard = Some(Instant::now());
+                            }
+                            let _ = cc_clone.hide();
+                        }
+                    }
+                });
+            }
             setup_tray(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             launch_app,
             set_menubar_height,
+            toggle_control_center,
+            hide_control_center,
             win32::get_exe_icon,
             win32::get_running_apps,
             win32::focus_or_launch_app,
@@ -199,7 +291,13 @@ pub fn run() {
             pinned::add_pinned_app,
             pinned::remove_pinned_app,
             metrics::get_system_metrics,
-            metrics::get_active_app_name
+            metrics::get_active_app_name,
+            controls::get_control_center_state,
+            controls::set_volume,
+            controls::set_muted,
+            controls::set_brightness,
+            controls::set_dark_mode,
+            controls::open_settings_page
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
