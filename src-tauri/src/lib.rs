@@ -1,39 +1,10 @@
-use std::process::Command;
+mod win32;
+
 use tauri::{Manager, PhysicalPosition, PhysicalSize, Position};
 
 #[tauri::command]
 fn launch_app(path: String) -> Result<(), String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("Application path cannot be empty".to_string());
-    }
-
-    match Command::new(trimmed).spawn() {
-        Ok(_) => Ok(()),
-        Err(primary_err) => {
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-                Command::new("cmd")
-                    .args(["/C", "start", "", trimmed])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn()
-                    .map(|_| ())
-                    .map_err(|fallback_err| {
-                        format!(
-                            "Failed to launch '{}': {} (fallback: {})",
-                            trimmed, primary_err, fallback_err
-                        )
-                    })
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                Err(format!("Failed to launch '{}': {}", trimmed, primary_err))
-            }
-        }
-    }
+    win32::spawn_app(&path)
 }
 
 fn position_dock_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
@@ -76,7 +47,12 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![launch_app])
+        .invoke_handler(tauri::generate_handler![
+            launch_app,
+            win32::get_exe_icon,
+            win32::get_running_apps,
+            win32::focus_or_launch_app
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
