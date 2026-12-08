@@ -136,6 +136,8 @@ pub struct MacShellPreferences {
     pub dock_magnification: bool,
     #[serde(default = "default_dock_glass_opacity")]
     pub dock_glass_opacity: u8,
+    #[serde(default = "default_true")]
+    pub dock_show_recents: bool,
 
     #[serde(default = "default_menubar_items")]
     pub menubar_items: Vec<MenuBarToolItem>,
@@ -157,6 +159,7 @@ impl Default for MacShellPreferences {
             dock_icon_size: 42,
             dock_magnification: true,
             dock_glass_opacity: 15,
+            dock_show_recents: true,
             menubar_items: default_menubar_items(),
             widgets_enabled: WidgetEnabledMap::default(),
             widgets_edit_mode: false,

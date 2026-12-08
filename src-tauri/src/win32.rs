@@ -45,8 +45,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetIconInfo, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
-    GW_OWNER, HICON, ICONINFO, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WS_CAPTION, WS_EX_TOOLWINDOW,
+    GW_OWNER, HICON, ICONINFO, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 
 pub fn spawn_app(path: &str) -> Result<(), String> {
@@ -1167,6 +1167,40 @@ pub struct WindowPreview {
     pub thumbnail_data_url: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningAppInfo {
+    pub exe_name: String,
+    pub display_name: String,
+    pub hwnd_id: isize,
+    pub is_minimized: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserFolders {
+    pub downloads: String,
+    pub documents: String,
+    pub pictures: String,
+}
+
+#[cfg(target_os = "windows")]
+static WINDOW_THUMBNAIL_CACHE: OnceLock<Mutex<HashMap<isize, String>>> = OnceLock::new();
+#[cfg(target_os = "windows")]
+static EXE_THUMBNAIL_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+#[cfg(target_os = "windows")]
+static INSTALLED_APPS_CACHE: OnceLock<Mutex<Option<Vec<InstalledApp>>>> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn window_thumbnail_cache() -> &'static Mutex<HashMap<isize, String>> {
+    WINDOW_THUMBNAIL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn exe_thumbnail_cache() -> &'static Mutex<HashMap<String, String>> {
+    EXE_THUMBNAIL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 #[cfg(target_os = "windows")]
 fn read_window_title(hwnd: HWND) -> String {
     let len = unsafe { GetWindowTextLengthW(hwnd) };
@@ -1235,7 +1269,6 @@ fn capture_scaled_window_thumbnail(
             )
         };
     }
-    unsafe { SelectObject(mem_dc, old_obj) };
 
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -1262,6 +1295,38 @@ fn capture_scaled_window_thumbnail(
             DIB_RGB_COLORS,
         )
     };
+
+    // Some GPU-accelerated windows return all-zero RGB via PrintWindow; fall back to BitBlt.
+    let all_black = lines > 0 && pixels.chunks_exact(4).take(1200).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0);
+    if all_black && printed {
+        let _ = unsafe {
+            BitBlt(
+                mem_dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                Some(screen_dc),
+                x,
+                y,
+                SRCCOPY,
+            )
+        };
+        let _ = unsafe {
+            GetDIBits(
+                mem_dc,
+                bitmap,
+                0,
+                height,
+                Some(pixels.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+    }
+
+    unsafe { SelectObject(mem_dc, old_obj) };
+
     if lines == 0 {
         return Err("GetDIBits failed for preview".to_string());
     }
@@ -1296,6 +1361,57 @@ fn capture_scaled_window_thumbnail(
     Ok(format!("data:image/png;base64,{b64}"))
 }
 
+#[cfg(target_os = "windows")]
+fn store_thumbnail_cache(hwnd: HWND, exe_name: Option<&str>, data_url: &str) {
+    if data_url.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = window_thumbnail_cache().lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(hwnd.0 as isize, data_url.to_string());
+    }
+    if let Some(exe) = exe_name {
+        if let Ok(mut guard) = exe_thumbnail_cache().lock() {
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            guard.insert(exe.to_lowercase(), data_url.to_string());
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn cache_window_thumbnail_for_hwnd(hwnd: HWND) {
+    if is_window_minimized(hwnd) {
+        return;
+    }
+    let Some((wx, wy, ww, wh)) = get_window_bounds(hwnd) else {
+        return;
+    };
+    if ww < 80 || wh < 80 {
+        return;
+    }
+    if let Ok(url) = capture_scaled_window_thumbnail(hwnd, wx, wy, ww, wh, 220, 135) {
+        let exe = resolve_window_exe(hwnd);
+        store_thumbnail_cache(hwnd, exe.as_deref(), &url);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn cache_topmost_window_thumbnail() {
+    if let Some((hwnd, exe_name)) = topmost_non_macshell_window() {
+        if let Some((wx, wy, ww, wh)) = get_window_bounds(hwnd) {
+            if ww >= 80 && wh >= 80 {
+                if let Ok(url) = capture_scaled_window_thumbnail(hwnd, wx, wy, ww, wh, 220, 135) {
+                    store_thumbnail_cache(hwnd, Some(&exe_name), &url);
+                }
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn get_window_preview(path: String) -> Result<Option<WindowPreview>, String> {
     #[cfg(target_os = "windows")]
@@ -1306,11 +1422,27 @@ pub async fn get_window_preview(path: String) -> Result<Option<WindowPreview>, S
             };
 
             let title = read_window_title(hwnd);
+            let exe_name = resolve_window_exe(hwnd);
+
             if is_window_minimized(hwnd) {
+                let cached = window_thumbnail_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&(hwnd.0 as isize)).cloned())
+                    .or_else(|| {
+                        exe_name.as_deref().and_then(|exe| {
+                            exe_thumbnail_cache()
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.get(&exe.to_lowercase()).cloned())
+                        })
+                    })
+                    .unwrap_or_default();
+
                 return Ok(Some(WindowPreview {
                     hwnd_id: hwnd.0 as isize,
                     title: if title.is_empty() { path } else { title },
-                    thumbnail_data_url: String::new(),
+                    thumbnail_data_url: cached,
                 }));
             }
 
@@ -1321,6 +1453,8 @@ pub async fn get_window_preview(path: String) -> Result<Option<WindowPreview>, S
             let thumbnail_data_url =
                 capture_scaled_window_thumbnail(hwnd, wx, wy, ww, wh, 220, 135)
                     .unwrap_or_default();
+
+            store_thumbnail_cache(hwnd, exe_name.as_deref(), &thumbnail_data_url);
 
             Ok(Some(WindowPreview {
                 hwnd_id: hwnd.0 as isize,
@@ -1335,6 +1469,199 @@ pub async fn get_window_preview(path: String) -> Result<Option<WindowPreview>, S
     {
         let _ = path;
         Ok(None)
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn enum_detailed_apps_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !is_app_window(hwnd) {
+        return BOOL(1);
+    }
+
+    if let Some(exe_name) = resolve_window_exe(hwnd) {
+        if exe_name.eq_ignore_ascii_case("macshell.exe") {
+            return BOOL(1);
+        }
+        let class_name = get_window_class(hwnd);
+        if exe_name == "explorer.exe"
+            && matches!(
+                class_name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            )
+        {
+            return BOOL(1);
+        }
+
+        let title = read_window_title(hwnd);
+        let display_name = if !title.trim().is_empty() {
+            title
+        } else {
+            exe_name
+                .strip_suffix(".exe")
+                .unwrap_or(&exe_name)
+                .to_string()
+        };
+
+        let list = unsafe { &mut *(lparam.0 as *mut Vec<RunningAppInfo>) };
+        list.push(RunningAppInfo {
+            exe_name,
+            display_name,
+            hwnd_id: hwnd.0 as isize,
+            is_minimized: is_window_minimized(hwnd),
+        });
+    }
+
+    BOOL(1)
+}
+
+#[tauri::command]
+pub fn get_running_apps_detailed() -> Vec<RunningAppInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut list = Vec::new();
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_detailed_apps_proc),
+                LPARAM(&mut list as *mut Vec<RunningAppInfo> as isize),
+            );
+        }
+        list
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+#[tauri::command]
+pub fn get_minimized_windows() -> Vec<WindowPreview> {
+    #[cfg(target_os = "windows")]
+    {
+        let apps = get_running_apps_detailed();
+        apps.into_iter()
+            .filter(|a| a.is_minimized)
+            .map(|a| {
+                let cached = window_thumbnail_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&a.hwnd_id).cloned())
+                    .or_else(|| {
+                        exe_thumbnail_cache()
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.get(&a.exe_name).cloned())
+                    })
+                    .unwrap_or_default();
+                WindowPreview {
+                    hwnd_id: a.hwnd_id,
+                    title: a.display_name,
+                    thumbnail_data_url: cached,
+                }
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+#[tauri::command]
+pub fn focus_window_by_hwnd(hwnd_id: isize) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if hwnd_id != 0 {
+            let hwnd = HWND(hwnd_id as *mut core::ffi::c_void);
+            focus_hwnd(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_id;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn maximize_active_window() -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some((hwnd, _)) = topmost_non_macshell_window() {
+            unsafe {
+                if IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn close_active_window() -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some((hwnd, _)) = topmost_non_macshell_window() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn is_desktop_focused() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() || fg == unsafe { GetShellWindow() } {
+            return true;
+        }
+        if let Some(exe) = get_window_process_exe(fg) {
+            if exe == "explorer.exe" {
+                let cls = get_window_class(fg);
+                if matches!(
+                    cls.as_str(),
+                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                ) {
+                    return true;
+                }
+            }
+            if exe.eq_ignore_ascii_case("macshell.exe") {
+                return true;
+            }
+            return false;
+        }
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+#[tauri::command]
+pub fn get_user_folders() -> UserFolders {
+    let profile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
+    UserFolders {
+        downloads: profile.join("Downloads").to_string_lossy().to_string(),
+        documents: profile.join("Documents").to_string_lossy().to_string(),
+        pictures: profile.join("Pictures").to_string_lossy().to_string(),
     }
 }
 
@@ -1420,7 +1747,14 @@ fn collect_shortcuts_recursive(
 pub async fn scan_installed_apps() -> Result<Vec<InstalledApp>, String> {
     #[cfg(target_os = "windows")]
     {
-        tauri::async_runtime::spawn_blocking(|| {
+        let cache = INSTALLED_APPS_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some(ref cached) = *guard {
+                return Ok(cached.clone());
+            }
+        }
+
+        let apps = tauri::async_runtime::spawn_blocking(|| {
             let _com = IconComGuard::init();
             let mut by_name: HashMap<String, (String, PathBuf)> = HashMap::new();
 
@@ -1440,7 +1774,7 @@ pub async fn scan_installed_apps() -> Result<Vec<InstalledApp>, String> {
             let mut items: Vec<(String, PathBuf)> = by_name.into_values().collect();
             items.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
 
-            let apps = items
+            items
                 .into_iter()
                 .map(|(name, path)| {
                     let path_str = path.to_string_lossy().to_string();
@@ -1451,12 +1785,15 @@ pub async fn scan_installed_apps() -> Result<Vec<InstalledApp>, String> {
                         icon_data_url,
                     }
                 })
-                .collect();
-
-            Ok(apps)
+                .collect::<Vec<InstalledApp>>()
         })
         .await
-        .map_err(|e| format!("Start Menu scan failed: {e}"))?
+        .map_err(|e| format!("Start Menu scan failed: {e}"))?;
+
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(apps.clone());
+        }
+        Ok(apps)
     }
     #[cfg(not(target_os = "windows"))]
     {

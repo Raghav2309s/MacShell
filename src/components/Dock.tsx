@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -13,7 +13,9 @@ import {
   AppWindow,
   Calculator,
   Camera,
+  Download,
   FileText,
+  Folder,
   FolderOpen,
   Globe,
   LayoutGrid,
@@ -29,13 +31,10 @@ import {
   DEFAULT_PREFERENCES,
   type MacShellPreferences,
   type PinnedAppRecord,
+  type RunningAppInfo,
+  type UserFolders,
+  type WindowPreviewData,
 } from "../types/preferences";
-
-interface WindowPreviewData {
-  hwnd_id: number;
-  title: string;
-  thumbnail_data_url: string;
-}
 
 interface FallbackVisual {
   icon: LucideIcon;
@@ -58,8 +57,35 @@ const DEFAULT_FALLBACK: FallbackVisual = {
   gradient: "from-indigo-400 to-blue-600",
 };
 
-const MAGNIFY_RANGE = 135;
+const MAGNIFY_RADIUS = 140;
+const MAX_SCALE = 1.55;
 const SYNC_INTERVAL_MS = 1500;
+const RECENTS_STORAGE_KEY = "macshell.dock.recentApps";
+
+function loadRecentApps(): PinnedAppRecord[] {
+  try {
+    const raw = window.localStorage.getItem(RECENTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is PinnedAppRecord =>
+          typeof item?.name === "string" && typeof item?.path === "string",
+      )
+      .slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentApps(apps: PinnedAppRecord[]) {
+  try {
+    window.localStorage.setItem(RECENTS_STORAGE_KEY, JSON.stringify(apps.slice(0, 3)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function getExeFilename(appPath: string): string {
   const normalized = appPath.trim().toLowerCase();
@@ -88,32 +114,36 @@ function getFallbackVisual(appPath: string): FallbackVisual {
   return FALLBACK_VISUALS[key] ?? FALLBACK_VISUALS[exe] ?? DEFAULT_FALLBACK;
 }
 
-function useDockMagnification(
+/**
+ * Parabolic cosine magnification:
+ * s(d) = 1 + (s_max - 1) * (1 + cos(pi * d / R)) / 2
+ */
+function useParabolicDockMagnification(
   mouseX: MotionValue<number>,
   baseSize: number,
   magnificationEnabled: boolean,
 ) {
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const maxSize = magnificationEnabled
-    ? Math.min(78, Math.round(baseSize * 1.42))
-    : baseSize;
 
-  const distance = useTransform(mouseX, (cursorX) => {
+  const sizeTarget = useTransform(mouseX, (cursorX) => {
     const bounds = buttonRef.current?.getBoundingClientRect();
-    if (!bounds) return Infinity;
-    return cursorX - bounds.x - bounds.width / 2;
+    if (!bounds || !magnificationEnabled || !Number.isFinite(cursorX)) {
+      return baseSize;
+    }
+    const d = cursorX - bounds.x - bounds.width / 2;
+    if (Math.abs(d) >= MAGNIFY_RADIUS) {
+      return baseSize;
+    }
+    const scale =
+      1 +
+      ((MAX_SCALE - 1) * (1 + Math.cos((Math.PI * d) / MAGNIFY_RADIUS))) / 2;
+    return baseSize * scale;
   });
 
-  const sizeSync = useTransform(
-    distance,
-    [-MAGNIFY_RANGE, 0, MAGNIFY_RANGE],
-    [baseSize, maxSize, baseSize],
-  );
-
-  const size = useSpring(sizeSync, {
-    mass: 0.1,
-    stiffness: 180,
-    damping: 14,
+  const size = useSpring(sizeTarget, {
+    mass: 0.12,
+    stiffness: 220,
+    damping: 16,
   });
 
   const innerIconSize = useTransform(size, (s) => Math.round(s * 0.52));
@@ -128,12 +158,13 @@ interface DockIconProps {
   baseSize: number;
   magnificationEnabled: boolean;
   isActive: boolean;
+  isPinned: boolean;
   isMenuOpen: boolean;
   preview: WindowPreviewData | null;
   isPreviewOpen: boolean;
   onActivate: (app: PinnedAppRecord, iconCenterX: number) => void;
   onOpenMenu: (app: PinnedAppRecord) => void;
-  onUnpin: (app: PinnedAppRecord) => void;
+  onPinOrUnpin: (app: PinnedAppRecord, isPinned: boolean) => void;
   onHoverStart: (app: PinnedAppRecord) => void;
   onHoverEnd: () => void;
   onPreviewFocus: (app: PinnedAppRecord) => void;
@@ -148,19 +179,20 @@ function DockIcon({
   baseSize,
   magnificationEnabled,
   isActive,
+  isPinned,
   isMenuOpen,
   preview,
   isPreviewOpen,
   onActivate,
   onOpenMenu,
-  onUnpin,
+  onPinOrUnpin,
   onHoverStart,
   onHoverEnd,
   onPreviewFocus,
   onPreviewCloseWindow,
   previewCardRef,
 }: DockIconProps) {
-  const { buttonRef, size, innerIconSize } = useDockMagnification(
+  const { buttonRef, size, innerIconSize } = useParabolicDockMagnification(
     mouseX,
     baseSize,
     magnificationEnabled,
@@ -182,13 +214,13 @@ function DockIcon({
         onHoverEnd();
       }}
     >
-      {/* Mini Live Window Preview Popover */}
+      {/* Mini Live / Cached Window Preview Popover */}
       {isPreviewOpen && preview && !isMenuOpen && (
         <div
           ref={previewCardRef}
           onMouseEnter={() => onHoverStart(app)}
           onMouseLeave={onHoverEnd}
-          className="absolute bottom-full mb-3 z-40 w-[232px] rounded-2xl border border-white/20 bg-neutral-900/90 p-2 text-white shadow-2xl backdrop-blur-2xl"
+          className="liquid-glass liquid-glass-dark absolute bottom-full mb-3 z-40 w-[232px] rounded-2xl p-2 text-white"
         >
           <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
             <span className="truncate text-[11px] font-semibold text-white/95">
@@ -221,27 +253,31 @@ function DockIcon({
               />
             ) : (
               <span className="text-[11px] text-white/60">
-                Minimized • Click to restore
+                Click to focus window
               </span>
             )}
           </button>
         </div>
       )}
 
-      {/* Right-Click Unpin Menu */}
+      {/* Right-Click Context Menu */}
       {isMenuOpen && (
         <div
           ref={previewCardRef}
           onMouseDown={(e) => e.stopPropagation()}
-          className="absolute bottom-full mb-2 z-40 flex items-center rounded-lg border border-white/20 bg-neutral-900/90 p-0.5 shadow-xl backdrop-blur-xl"
+          className="liquid-glass liquid-glass-dark absolute bottom-full mb-2 z-40 flex items-center rounded-lg p-0.5"
         >
           <button
             type="button"
-            onClick={() => onUnpin(app)}
-            className="flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-[11px] font-medium text-red-300 transition-colors hover:bg-red-500/20 hover:text-red-200 focus:outline-none"
+            onClick={() => onPinOrUnpin(app, isPinned)}
+            className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors focus:outline-none ${
+              isPinned
+                ? "text-red-300 hover:bg-red-500/20 hover:text-red-200"
+                : "text-sky-300 hover:bg-[#007AFF]/30 hover:text-white"
+            }`}
           >
-            <Trash2 className="h-3 w-3" />
-            <span>Unpin</span>
+            {isPinned ? <Trash2 className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
+            <span>{isPinned ? "Unpin from Dock" : "Pin to Dock"}</span>
           </button>
         </div>
       )}
@@ -266,7 +302,7 @@ function DockIcon({
         whileTap={{ scale: 0.9 }}
         onClick={() => {
           const bounds = buttonRef.current?.getBoundingClientRect();
-          const centerX = bounds ? bounds.x + bounds.width / 2 : 512;
+          const centerX = bounds ? bounds.x + bounds.width / 2 : 580;
           onActivate(app, centerX);
         }}
         onContextMenu={(e) => {
@@ -297,6 +333,7 @@ function DockIcon({
         )}
       </motion.button>
 
+      {/* 4px Active Dot Indicator */}
       <div className="mt-1 flex h-1.5 items-center justify-center">
         <span
           className={`h-1 w-1 rounded-full transition-all duration-200 ${
@@ -306,6 +343,67 @@ function DockIcon({
           }`}
         />
       </div>
+    </div>
+  );
+}
+
+interface MinimizedTileProps {
+  win: WindowPreviewData;
+  mouseX: MotionValue<number>;
+  baseSize: number;
+  magnificationEnabled: boolean;
+  onRestore: (hwndId: number) => void;
+}
+
+function MinimizedTile({
+  win,
+  mouseX,
+  baseSize,
+  magnificationEnabled,
+  onRestore,
+}: MinimizedTileProps) {
+  const { buttonRef, size } = useParabolicDockMagnification(
+    mouseX,
+    baseSize,
+    magnificationEnabled,
+  );
+  const [hovered, setHovered] = useState(false);
+
+  return (
+    <div className="relative flex flex-col items-center">
+      {hovered && (
+        <motion.span
+          initial={{ opacity: 0, y: 4 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.12 }}
+          className="pointer-events-none absolute bottom-full mb-2 max-w-[180px] truncate whitespace-nowrap rounded-md border border-white/15 bg-neutral-900/85 px-2 py-0.5 text-[11px] font-medium leading-4 text-white/95 shadow-md backdrop-blur-md"
+        >
+          {win.title}
+        </motion.span>
+      )}
+      <motion.button
+        ref={buttonRef}
+        type="button"
+        aria-label={`Restore ${win.title}`}
+        style={{ width: size, height: size }}
+        whileTap={{ scale: 0.9 }}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        onClick={() => onRestore(win.hwnd_id)}
+        className="relative flex cursor-pointer items-center justify-center overflow-hidden rounded-xl border border-white/25 bg-neutral-900/70 p-0.5 shadow-[0_4px_12px_rgba(0,0,0,0.3)] transition-colors hover:border-white/50 focus:outline-none"
+      >
+        {win.thumbnail_data_url ? (
+          <img
+            src={win.thumbnail_data_url}
+            alt={win.title}
+            draggable={false}
+            className="h-full w-full rounded-lg object-cover"
+          />
+        ) : (
+          <AppWindow className="h-5 w-5 text-white/80" />
+        )}
+      </motion.button>
+      <div className="mt-1 h-1.5" />
     </div>
   );
 }
@@ -331,7 +429,7 @@ function DockActionButton({
   onClick,
   buttonClassName = "border border-dashed border-white/30 bg-white/10 text-white/85 hover:border-white/55 hover:bg-white/20 hover:text-white",
 }: DockActionButtonProps) {
-  const { buttonRef, size, innerIconSize } = useDockMagnification(
+  const { buttonRef, size, innerIconSize } = useParabolicDockMagnification(
     mouseX,
     baseSize,
     magnificationEnabled,
@@ -381,14 +479,18 @@ export function Dock() {
   const activeOverlayRef = useRef<HTMLDivElement | null>(null);
 
   const [prefs, setPrefs] = useState<MacShellPreferences>(DEFAULT_PREFERENCES);
+  const [darkMode, setDarkMode] = useState(true);
   const [pinnedApps, setPinnedApps] = useState<PinnedAppRecord[]>([]);
+  const [recentApps, setRecentApps] = useState<PinnedAppRecord[]>(loadRecentApps);
   const [iconsByPath, setIconsByPath] = useState<Record<string, string>>({});
   const [processMap, setProcessMap] = useState<Record<string, string[]>>({});
   const [runningApps, setRunningApps] = useState<Set<string>>(() => new Set());
+  const [runningDetailed, setRunningDetailed] = useState<RunningAppInfo[]>([]);
+  const [minimizedWindows, setMinimizedWindows] = useState<WindowPreviewData[]>([]);
+  const [userFolders, setUserFolders] = useState<UserFolders | null>(null);
   const [contextMenuPath, setContextMenuPath] = useState<string | null>(null);
   const [isAutoHidden, setIsAutoHidden] = useState(false);
 
-  // Hover mini window preview state
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [previewData, setPreviewData] = useState<WindowPreviewData | null>(null);
   const hoverDelayRef = useRef<number | null>(null);
@@ -423,12 +525,18 @@ export function Dock() {
     }).catch(() => {});
   }, []);
 
-  const syncRunningApps = useCallback(async () => {
+  const syncRunningState = useCallback(async () => {
     try {
-      const activeList = await invoke<string[]>("get_running_apps");
+      const [activeList, detailed, minimized] = await Promise.all([
+        invoke<string[]>("get_running_apps"),
+        invoke<RunningAppInfo[]>("get_running_apps_detailed"),
+        invoke<WindowPreviewData[]>("get_minimized_windows"),
+      ]);
       setRunningApps(new Set(activeList.map((name) => name.toLowerCase())));
+      setRunningDetailed(detailed);
+      setMinimizedWindows(minimized.slice(0, 3));
     } catch (error) {
-      console.error("Failed to sync running apps:", error);
+      console.error("Failed to sync running dock state:", error);
     }
   }, []);
 
@@ -437,13 +545,17 @@ export function Dock() {
 
     async function initData() {
       try {
-        const [apps, loadedPrefs] = await Promise.all([
+        const [apps, loadedPrefs, folders, ccState] = await Promise.all([
           invoke<PinnedAppRecord[]>("get_pinned_apps"),
           invoke<MacShellPreferences>("get_preferences"),
+          invoke<UserFolders>("get_user_folders"),
+          invoke<{ dark_mode: boolean }>("get_control_center_state"),
         ]);
         if (!cancelled) {
           setPinnedApps(apps);
           setPrefs(loadedPrefs);
+          setUserFolders(folders);
+          setDarkMode(ccState.dark_mode);
         }
       } catch (error) {
         console.error("Failed to initialize dock data:", error);
@@ -455,20 +567,20 @@ export function Dock() {
     const unlistenPinned = listen<PinnedAppRecord[]>(
       "pinned-apps-updated",
       (event) => {
-        if (!cancelled) {
-          setPinnedApps(event.payload);
-        }
+        if (!cancelled) setPinnedApps(event.payload);
       },
     );
 
     const unlistenPrefs = listen<MacShellPreferences>(
       "preferences-updated",
       (event) => {
-        if (!cancelled) {
-          setPrefs(event.payload);
-        }
+        if (!cancelled) setPrefs(event.payload);
       },
     );
+
+    const unlistenTheme = listen<boolean>("theme-changed", (event) => {
+      if (!cancelled) setDarkMode(event.payload);
+    });
 
     const unlistenAutoHide = listen<boolean>(
       "dock-autohide-changed",
@@ -489,13 +601,68 @@ export function Dock() {
       cancelled = true;
       void unlistenPinned.then((u) => u());
       void unlistenPrefs.then((u) => u());
+      void unlistenTheme.then((u) => u());
       void unlistenAutoHide.then((u) => u());
     };
   }, [mouseX]);
 
+  const isAppActive = useCallback(
+    (appPath: string) => {
+      const candidates = processMap[appPath] ?? getFallbackProcessCandidates(appPath);
+      return candidates.some((proc) => runningApps.has(proc));
+    },
+    [processMap, runningApps],
+  );
+
+  // Zone 1: Pinned apps + unpinned running Windows apps
+  const leftZoneApps = useMemo(() => {
+    const pinnedExes = new Set<string>();
+    for (const app of pinnedApps) {
+      const candidates = processMap[app.path] ?? getFallbackProcessCandidates(app.path);
+      for (const c of candidates) pinnedExes.add(c.toLowerCase());
+    }
+
+    const unpinnedRunning: PinnedAppRecord[] = [];
+    const seenExe = new Set<string>();
+    for (const r of runningDetailed) {
+      const exeLower = r.exeName.toLowerCase();
+      if (
+        pinnedExes.has(exeLower) ||
+        seenExe.has(exeLower) ||
+        exeLower === "applicationframehost.exe"
+      ) {
+        continue;
+      }
+      seenExe.add(exeLower);
+      const shortName =
+        exeLower.replace(/\.exe$/i, "").replace(/^\w/, (c) => c.toUpperCase()) ||
+        r.displayName;
+      unpinnedRunning.push({ name: shortName, path: exeLower });
+    }
+
+    return [
+      ...pinnedApps.map((app) => ({ app, isPinned: true })),
+      ...unpinnedRunning.slice(0, 4).map((app) => ({ app, isPinned: false })),
+    ];
+  }, [pinnedApps, processMap, runningDetailed]);
+
+  // Zone 2: Up to 3 recent apps not in Left Zone
+  const middleRecentApps = useMemo(() => {
+    if (!prefs.dockShowRecents) return [];
+    const leftPaths = new Set(leftZoneApps.map((item) => item.app.path.toLowerCase()));
+    return recentApps
+      .filter((r) => !leftPaths.has(r.path.toLowerCase()))
+      .slice(0, 3);
+  }, [prefs.dockShowRecents, leftZoneApps, recentApps]);
+
+  const allDisplayedApps = useMemo(
+    () => [...leftZoneApps.map((i) => i.app), ...middleRecentApps],
+    [leftZoneApps, middleRecentApps],
+  );
+
   useEffect(() => {
     let cancelled = false;
-    const missing = pinnedApps.filter(
+    const missing = allDisplayedApps.filter(
       (app) => !attemptedIconsRef.current.has(app.path),
     );
     if (missing.length > 0) {
@@ -526,12 +693,12 @@ export function Dock() {
       });
     }
 
-    if (pinnedApps.length > 0) {
+    if (allDisplayedApps.length > 0) {
       void invoke<Record<string, string[]>>("resolve_process_candidates", {
-        paths: pinnedApps.map((a) => a.path),
+        paths: allDisplayedApps.map((a) => a.path),
       })
         .then((map) => {
-          if (!cancelled) setProcessMap(map);
+          if (!cancelled) setProcessMap((prev) => ({ ...prev, ...map }));
         })
         .catch(() => {});
     }
@@ -539,18 +706,18 @@ export function Dock() {
     return () => {
       cancelled = true;
     };
-  }, [pinnedApps]);
+  }, [allDisplayedApps]);
 
   useEffect(() => {
-    void syncRunningApps();
+    void syncRunningState();
     const timer = window.setInterval(() => {
-      void syncRunningApps();
+      void syncRunningState();
     }, SYNC_INTERVAL_MS);
 
     return () => {
       window.clearInterval(timer);
     };
-  }, [syncRunningApps]);
+  }, [syncRunningState]);
 
   useEffect(() => {
     if (!contextMenuPath) return;
@@ -588,20 +755,25 @@ export function Dock() {
     return () => observer.disconnect();
   }, [
     reportInteractiveBounds,
-    pinnedApps,
+    leftZoneApps,
+    middleRecentApps,
+    minimizedWindows,
     prefs.dockIconSize,
     previewPath,
     previewData,
     contextMenuPath,
   ]);
 
-  const isAppActive = useCallback(
-    (appPath: string) => {
-      const candidates = processMap[appPath] ?? getFallbackProcessCandidates(appPath);
-      return candidates.some((proc) => runningApps.has(proc));
-    },
-    [processMap, runningApps],
-  );
+  const recordRecentApp = useCallback((app: PinnedAppRecord) => {
+    setRecentApps((prev) => {
+      const next = [
+        app,
+        ...prev.filter((r) => r.path.toLowerCase() !== app.path.toLowerCase()),
+      ].slice(0, 3);
+      saveRecentApps(next);
+      return next;
+    });
+  }, []);
 
   const handleHoverStart = useCallback(
     (app: PinnedAppRecord) => {
@@ -663,13 +835,14 @@ export function Dock() {
     setContextMenuPath(null);
     setPreviewPath(null);
     setPreviewData(null);
+    recordRecentApp(app);
     try {
       await invoke("dock_or_minimize_app", {
         path: app.path,
         iconCenterX,
       });
       window.setTimeout(() => {
-        void syncRunningApps();
+        void syncRunningState();
       }, 300);
     } catch (error) {
       console.error(`Failed to focus, launch, or minimize ${app.name}:`, error);
@@ -682,7 +855,7 @@ export function Dock() {
     try {
       await invoke("focus_or_launch_app", { path: app.path });
       window.setTimeout(() => {
-        void syncRunningApps();
+        void syncRunningState();
       }, 250);
     } catch (error) {
       console.error(`Failed to restore ${app.name}:`, error);
@@ -695,27 +868,33 @@ export function Dock() {
     try {
       await invoke("close_app_window", { hwndId });
       window.setTimeout(() => {
-        void syncRunningApps();
+        void syncRunningState();
       }, 300);
     } catch (error) {
       console.error("Failed to close app window:", error);
     }
   }
 
-  async function handleUnpinApp(app: PinnedAppRecord) {
+  async function handlePinOrUnpin(app: PinnedAppRecord, isPinned: boolean) {
     setContextMenuPath(null);
     try {
-      const updated = await invoke<PinnedAppRecord[]>("remove_pinned_app", {
-        path: app.path,
-      });
+      const updated = isPinned
+        ? await invoke<PinnedAppRecord[]>("remove_pinned_app", { path: app.path })
+        : await invoke<PinnedAppRecord[]>("add_pinned_app", {
+            name: app.name,
+            path: app.path,
+          });
       setPinnedApps(updated);
     } catch (error) {
-      console.error(`Failed to unpin ${app.name}:`, error);
+      console.error(`Failed to update pin for ${app.name}:`, error);
     }
   }
 
   const pillHeight = prefs.dockIconSize + 16;
-  const glassOpacity = Math.max(0.05, Math.min(0.8, prefs.dockGlassOpacity / 100));
+  const glassAlpha = Math.max(0.05, Math.min(0.8, prefs.dockGlassOpacity / 100));
+  const pillBackground = darkMode
+    ? `rgba(22, 22, 28, ${Math.max(0.28, glassAlpha)})`
+    : `rgba(248, 250, 255, ${Math.max(0.42, glassAlpha + 0.2)})`;
 
   return (
     <div className="flex h-full w-full items-end justify-center overflow-hidden pb-2">
@@ -737,11 +916,13 @@ export function Dock() {
         onMouseLeave={() => mouseX.set(Infinity)}
         style={{
           height: `${pillHeight}px`,
-          backgroundColor: `rgba(255, 255, 255, ${glassOpacity})`,
+          backgroundColor: pillBackground,
         }}
-        className="backdrop-blur-xl bg-white/15 border border-white/20 rounded-2xl flex items-end gap-2.5 px-3 pt-1.5 pb-1 shadow-[0_8px_32px_rgba(0,0,0,0.3)]"
+        className={`liquid-glass rounded-2xl flex items-end gap-2 px-3 pt-1.5 pb-1 ${
+          darkMode ? "liquid-glass-dark" : "liquid-glass-light"
+        }`}
       >
-        {/* Left Launchpad / App Library Button */}
+        {/* ZONE 1 (Left): Launchpad + Pinned + Running Apps */}
         <DockActionButton
           label="Launchpad"
           ariaLabel="Open App Library Launchpad"
@@ -753,25 +934,21 @@ export function Dock() {
           buttonClassName="bg-gradient-to-br from-sky-400 via-[#007AFF] to-indigo-600 text-white ring-1 ring-white/25 hover:ring-white/45"
         />
 
-        <div
-          aria-hidden="true"
-          className="mx-0.5 mb-2.5 h-7 w-px shrink-0 bg-white/20"
-        />
-
-        {pinnedApps.map((app) => {
+        {leftZoneApps.map(({ app, isPinned }) => {
           const active = isAppActive(app.path);
           const isOverlayTarget =
             contextMenuPath === app.path ||
             (previewPath === app.path && previewData !== null);
           return (
             <DockIcon
-              key={app.path}
+              key={`${isPinned ? "pinned" : "run"}-${app.path}`}
               app={app}
               iconDataUrl={iconsByPath[app.path]}
               mouseX={mouseX}
               baseSize={prefs.dockIconSize}
               magnificationEnabled={prefs.dockMagnification}
               isActive={active}
+              isPinned={isPinned}
               isMenuOpen={contextMenuPath === app.path}
               preview={previewPath === app.path ? previewData : null}
               isPreviewOpen={previewPath === app.path && previewData !== null}
@@ -783,7 +960,7 @@ export function Dock() {
                   prev === target.path ? null : target.path,
                 );
               }}
-              onUnpin={handleUnpinApp}
+              onPinOrUnpin={handlePinOrUnpin}
               onHoverStart={handleHoverStart}
               onHoverEnd={handleHoverEnd}
               onPreviewFocus={handlePreviewFocus}
@@ -799,9 +976,112 @@ export function Dock() {
           );
         })}
 
+        {/* ZONE 2 (Middle): Up to 3 Recent Apps */}
+        {middleRecentApps.length > 0 && (
+          <>
+            <div
+              aria-hidden="true"
+              className="mx-0.5 mb-2.5 h-7 w-px shrink-0 bg-white/20"
+            />
+            {middleRecentApps.map((app) => {
+              const active = isAppActive(app.path);
+              const isOverlayTarget =
+                contextMenuPath === app.path ||
+                (previewPath === app.path && previewData !== null);
+              return (
+                <DockIcon
+                  key={`recent-${app.path}`}
+                  app={app}
+                  iconDataUrl={iconsByPath[app.path]}
+                  mouseX={mouseX}
+                  baseSize={prefs.dockIconSize}
+                  magnificationEnabled={prefs.dockMagnification}
+                  isActive={active}
+                  isPinned={false}
+                  isMenuOpen={contextMenuPath === app.path}
+                  preview={previewPath === app.path ? previewData : null}
+                  isPreviewOpen={previewPath === app.path && previewData !== null}
+                  onActivate={handleActivate}
+                  onOpenMenu={(target) => {
+                    setPreviewPath(null);
+                    setPreviewData(null);
+                    setContextMenuPath((prev) =>
+                      prev === target.path ? null : target.path,
+                    );
+                  }}
+                  onPinOrUnpin={handlePinOrUnpin}
+                  onHoverStart={handleHoverStart}
+                  onHoverEnd={handleHoverEnd}
+                  onPreviewFocus={handlePreviewFocus}
+                  onPreviewCloseWindow={handleClosePreviewWindow}
+                  previewCardRef={(el) => {
+                    if (isOverlayTarget) {
+                      activeOverlayRef.current = el;
+                    } else if (!contextMenuPath && !previewPath) {
+                      activeOverlayRef.current = null;
+                    }
+                  }}
+                />
+              );
+            })}
+          </>
+        )}
+
+        {/* ZONE 3 (Right): Minimized Thumbnails + Downloads/Documents + Recycle Bin + Actions */}
         <div
           aria-hidden="true"
           className="mx-0.5 mb-2.5 h-7 w-px shrink-0 bg-white/20"
+        />
+
+        {minimizedWindows.map((win) => (
+          <MinimizedTile
+            key={`min-${win.hwnd_id}`}
+            win={win}
+            mouseX={mouseX}
+            baseSize={prefs.dockIconSize}
+            magnificationEnabled={prefs.dockMagnification}
+            onRestore={(hwndId) => {
+              void invoke("focus_window_by_hwnd", { hwndId }).then(() => {
+                window.setTimeout(() => void syncRunningState(), 250);
+              });
+            }}
+          />
+        ))}
+
+        {userFolders && (
+          <>
+            <DockActionButton
+              label="Downloads"
+              ariaLabel="Open Downloads folder"
+              icon={Download}
+              mouseX={mouseX}
+              baseSize={prefs.dockIconSize}
+              magnificationEnabled={prefs.dockMagnification}
+              onClick={() => void invoke("launch_app", { path: userFolders.downloads })}
+              buttonClassName="bg-gradient-to-br from-sky-400 to-blue-600 text-white ring-1 ring-white/25 hover:ring-white/45"
+            />
+            <DockActionButton
+              label="Documents"
+              ariaLabel="Open Documents folder"
+              icon={Folder}
+              mouseX={mouseX}
+              baseSize={prefs.dockIconSize}
+              magnificationEnabled={prefs.dockMagnification}
+              onClick={() => void invoke("launch_app", { path: userFolders.documents })}
+              buttonClassName="bg-gradient-to-br from-indigo-400 to-blue-700 text-white ring-1 ring-white/25 hover:ring-white/45"
+            />
+          </>
+        )}
+
+        <DockActionButton
+          label="Recycle Bin"
+          ariaLabel="Open Recycle Bin"
+          icon={Trash2}
+          mouseX={mouseX}
+          baseSize={prefs.dockIconSize}
+          magnificationEnabled={prefs.dockMagnification}
+          onClick={() => void invoke("open_recycle_bin")}
+          buttonClassName="bg-gradient-to-br from-zinc-500 to-zinc-700 text-white ring-1 ring-white/25 hover:ring-white/45"
         />
 
         <DockActionButton

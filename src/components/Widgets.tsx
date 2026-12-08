@@ -44,6 +44,14 @@ type WidgetId = keyof WidgetEnabledMap;
 
 const WEEKDAYS = ["S", "M", "T", "W", "T", "F", "S"];
 const PRESET_MINUTES = [1, 5, 10, 25];
+const CARD_WIDTH = 312;
+
+const DEFAULT_WIDGET_SLOTS: Record<WidgetId, { x: number; y: number }> = {
+  calendar: { x: 16, y: 48 },
+  clock: { x: 16, y: 184 },
+  timer: { x: 16, y: 318 },
+  media: { x: 16, y: 462 },
+};
 
 function formatCountdown(totalSeconds: number): string {
   const mins = Math.floor(totalSeconds / 60);
@@ -54,7 +62,9 @@ function formatCountdown(totalSeconds: number): string {
 interface DraggableWidgetCardProps {
   id: WidgetId;
   editMode: boolean;
-  offset: { x: number; y: number };
+  desktopFocused: boolean;
+  darkMode: boolean;
+  position: { x: number; y: number };
   onDragEnd: (id: WidgetId, next: { x: number; y: number }) => void;
   onCardRef: (id: string, el: HTMLElement | null) => void;
   onBoundsChange: () => void;
@@ -64,33 +74,38 @@ interface DraggableWidgetCardProps {
 function DraggableWidgetCard({
   id,
   editMode,
-  offset,
+  desktopFocused,
+  darkMode,
+  position,
   onDragEnd,
   onCardRef,
   onBoundsChange,
   children,
 }: DraggableWidgetCardProps) {
-  const [liveOffset, setLiveOffset] = useState(offset);
+  const [livePos, setLivePos] = useState(position);
   const dragStartRef = useRef<{
     pointerX: number;
     pointerY: number;
     baseX: number;
     baseY: number;
+    cardH: number;
   } | null>(null);
 
   useEffect(() => {
-    setLiveOffset(offset);
-  }, [offset]);
+    setLivePos(position);
+  }, [position]);
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLElement>) => {
     if (!editMode) return;
     if ((e.target as HTMLElement).closest("button")) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    void invoke("set_widget_drag_active", { active: true }).catch(() => {});
     dragStartRef.current = {
       pointerX: e.clientX,
       pointerY: e.clientY,
-      baseX: liveOffset.x,
-      baseY: liveOffset.y,
+      baseX: livePos.x,
+      baseY: livePos.y,
+      cardH: e.currentTarget.offsetHeight || 130,
     };
   };
 
@@ -99,9 +114,11 @@ function DraggableWidgetCard({
     if (!start) return;
     const dx = e.clientX - start.pointerX;
     const dy = e.clientY - start.pointerY;
-    const nextX = Math.max(-12, Math.min(82, start.baseX + dx));
-    const nextY = Math.max(-24, Math.min(480, start.baseY + dy));
-    setLiveOffset({ x: nextX, y: nextY });
+    const maxX = Math.max(16, window.innerWidth - CARD_WIDTH - 16);
+    const maxY = Math.max(48, window.innerHeight - start.cardH - 16);
+    const nextX = Math.max(12, Math.min(maxX, start.baseX + dx));
+    const nextY = Math.max(40, Math.min(maxY, start.baseY + dy));
+    setLivePos({ x: nextX, y: nextY });
     onBoundsChange();
   };
 
@@ -111,9 +128,12 @@ function DraggableWidgetCard({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    onDragEnd(id, liveOffset);
+    void invoke("set_widget_drag_active", { active: false }).catch(() => {});
+    onDragEnd(id, livePos);
     onBoundsChange();
   };
+
+  const vibrant = desktopFocused || editMode;
 
   return (
     <section
@@ -122,12 +142,20 @@ function DraggableWidgetCard({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       style={{
-        transform: `translate3d(${liveOffset.x}px, ${liveOffset.y}px, 0)`,
+        left: `${livePos.x}px`,
+        top: `${livePos.y}px`,
+        width: `${CARD_WIDTH}px`,
       }}
-      className={`relative w-[312px] rounded-2xl border bg-neutral-900/65 p-3 shadow-xl backdrop-blur-2xl transition-shadow ${
+      className={`liquid-glass absolute rounded-2xl p-3 transition-all duration-300 ${
+        darkMode ? "liquid-glass-dark" : "liquid-glass-light"
+      } ${
+        vibrant
+          ? "opacity-100 grayscale-0"
+          : "opacity-70 grayscale-[90%]"
+      } ${
         editMode
-          ? "cursor-grab border-[#007AFF]/70 ring-1 ring-[#007AFF]/40 active:cursor-grabbing"
-          : "border-white/15"
+          ? "cursor-grab border-[#007AFF]/80 ring-1 ring-[#007AFF]/50 active:cursor-grabbing"
+          : ""
       }`}
     >
       {editMode && (
@@ -142,6 +170,8 @@ function DraggableWidgetCard({
 
 export function Widgets() {
   const [prefs, setPrefs] = useState<MacShellPreferences>(DEFAULT_PREFERENCES);
+  const [desktopFocused, setDesktopFocused] = useState(true);
+  const [darkMode, setDarkMode] = useState(true);
   const [now, setNow] = useState<Date>(() => new Date());
   const [calendarExpanded, setCalendarExpanded] = useState(false);
   const [viewMonthOffset, setViewMonthOffset] = useState(0);
@@ -182,9 +212,17 @@ export function Widgets() {
 
   useEffect(() => {
     let cancelled = false;
-    void invoke<MacShellPreferences>("get_preferences")
-      .then((loaded) => {
-        if (!cancelled) setPrefs(loaded);
+    void Promise.all([
+      invoke<MacShellPreferences>("get_preferences"),
+      invoke<boolean>("is_desktop_focused"),
+      invoke<{ dark_mode: boolean }>("get_control_center_state"),
+    ])
+      .then(([loaded, focused, cc]) => {
+        if (!cancelled) {
+          setPrefs(loaded);
+          setDesktopFocused(focused);
+          setDarkMode(cc.dark_mode);
+        }
       })
       .catch(() => {});
 
@@ -195,9 +233,22 @@ export function Widgets() {
       },
     );
 
+    const unlistenFocus = listen<boolean>(
+      "desktop-focus-changed",
+      (event) => {
+        if (!cancelled) setDesktopFocused(event.payload);
+      },
+    );
+
+    const unlistenTheme = listen<boolean>("theme-changed", (event) => {
+      if (!cancelled) setDarkMode(event.payload);
+    });
+
     return () => {
       cancelled = true;
       void unlistenPrefs.then((u) => u());
+      void unlistenFocus.then((u) => u());
+      void unlistenTheme.then((u) => u());
     };
   }, []);
 
@@ -283,6 +334,21 @@ export function Widgets() {
     [prefs, updateWidgetPreferences],
   );
 
+  // Compute dynamic resting coordinates if user hasn't dragged widgets manually yet
+  const resolvedPositions = useMemo(() => {
+    const calExpandShift = calendarExpanded ? 170 : 0;
+    const baseClockY = DEFAULT_WIDGET_SLOTS.clock.y + calExpandShift;
+    const baseTimerY = DEFAULT_WIDGET_SLOTS.timer.y + calExpandShift;
+    const baseMediaY = DEFAULT_WIDGET_SLOTS.media.y + calExpandShift;
+
+    return {
+      calendar: prefs.widgetPositions.calendar ?? DEFAULT_WIDGET_SLOTS.calendar,
+      clock: prefs.widgetPositions.clock ?? { x: DEFAULT_WIDGET_SLOTS.clock.x, y: baseClockY },
+      timer: prefs.widgetPositions.timer ?? { x: DEFAULT_WIDGET_SLOTS.timer.x, y: baseTimerY },
+      media: prefs.widgetPositions.media ?? { x: DEFAULT_WIDGET_SLOTS.media.x, y: baseMediaY },
+    };
+  }, [prefs.widgetPositions, calendarExpanded]);
+
   const selectPreset = (mins: number) => {
     const secs = mins * 60;
     setTimerRunning(false);
@@ -351,14 +417,17 @@ export function Widgets() {
     durationSeconds > 0 ? (remainingSeconds / durationSeconds) * 100 : 0;
 
   return (
-    <div className="flex h-full w-full flex-col gap-2.5 overflow-visible p-1 text-white select-none">
+    <div className="relative h-screen w-screen overflow-hidden select-none">
       {/* Edit Widgets Header Banner */}
       {prefs.widgetsEditMode && (
         <div
           ref={(el) => setCardRef("edit-banner", el)}
-          className="flex w-[312px] items-center justify-between rounded-2xl border border-[#007AFF]/60 bg-neutral-900/90 px-3 py-2 text-xs shadow-xl backdrop-blur-2xl"
+          style={{ left: "50%", top: "48px", transform: "translateX(-50%)" }}
+          className="liquid-glass liquid-glass-dark absolute z-30 flex items-center gap-4 rounded-2xl border-[#007AFF]/60 px-4 py-2 text-xs text-white"
         >
-          <span className="font-semibold text-white">Drag Widgets to Arrange</span>
+          <span className="font-semibold text-white">
+            Edit Mode • Drag widgets anywhere on desktop
+          </span>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -394,7 +463,9 @@ export function Widgets() {
         <DraggableWidgetCard
           id="calendar"
           editMode={prefs.widgetsEditMode}
-          offset={prefs.widgetPositions.calendar ?? { x: 0, y: 0 }}
+          desktopFocused={desktopFocused}
+          darkMode={darkMode}
+          position={resolvedPositions.calendar}
           onDragEnd={handleWidgetDragEnd}
           onCardRef={setCardRef}
           onBoundsChange={reportInteractiveRects}
@@ -410,10 +481,10 @@ export function Widgets() {
                 </span>
               </div>
               <div>
-                <div className="text-xs font-semibold text-white">
+                <div className="text-xs font-semibold">
                   {now.toLocaleDateString("en-US", { month: "long", year: "numeric" })}
                 </div>
-                <div className="text-[11px] text-white/60">
+                <div className="text-[11px] opacity-60">
                   {now.toLocaleDateString("en-US", { weekday: "long" })}
                 </div>
               </div>
@@ -423,7 +494,7 @@ export function Widgets() {
               type="button"
               aria-label={calendarExpanded ? "Collapse Calendar" : "Expand Calendar"}
               onClick={() => setCalendarExpanded((prev) => !prev)}
-              className="flex cursor-pointer items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white/85 transition-colors hover:bg-white/20 hover:text-white"
+              className="flex cursor-pointer items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 text-[11px] font-medium transition-colors hover:bg-white/20"
             >
               <CalendarIcon className="h-3 w-3" />
               {calendarExpanded ? (
@@ -446,7 +517,7 @@ export function Widgets() {
               >
                 <div className="mt-3 border-t border-white/10 pt-2.5">
                   <div className="mb-2 flex items-center justify-between px-1">
-                    <span className="text-[11px] font-semibold text-white/90">
+                    <span className="text-[11px] font-semibold">
                       {calendarData.monthLabel}
                     </span>
                     <div className="flex items-center gap-1">
@@ -454,7 +525,7 @@ export function Widgets() {
                         type="button"
                         aria-label="Previous month"
                         onClick={() => setViewMonthOffset((o) => o - 1)}
-                        className="cursor-pointer rounded-md p-1 text-white/70 hover:bg-white/10 hover:text-white"
+                        className="cursor-pointer rounded-md p-1 opacity-70 hover:bg-white/10 hover:opacity-100"
                       >
                         <ChevronLeft className="h-3.5 w-3.5" />
                       </button>
@@ -462,7 +533,7 @@ export function Widgets() {
                         type="button"
                         aria-label="Next month"
                         onClick={() => setViewMonthOffset((o) => o + 1)}
-                        className="cursor-pointer rounded-md p-1 text-white/70 hover:bg-white/10 hover:text-white"
+                        className="cursor-pointer rounded-md p-1 opacity-70 hover:bg-white/10 hover:opacity-100"
                       >
                         <ChevronRight className="h-3.5 w-3.5" />
                       </button>
@@ -471,7 +542,7 @@ export function Widgets() {
 
                   <div className="grid grid-cols-7 gap-1 text-center text-[10px]">
                     {WEEKDAYS.map((day, idx) => (
-                      <span key={`${day}-${idx}`} className="font-semibold text-white/45">
+                      <span key={`${day}-${idx}`} className="font-semibold opacity-45">
                         {day}
                       </span>
                     ))}
@@ -486,7 +557,7 @@ export function Widgets() {
                               ? ""
                               : isToday
                                 ? "bg-[#007AFF] font-bold text-white shadow-sm"
-                                : "text-white/80 hover:bg-white/10"
+                                : "opacity-85 hover:bg-white/10"
                           }`}
                         >
                           {day ?? ""}
@@ -506,13 +577,15 @@ export function Widgets() {
         <DraggableWidgetCard
           id="clock"
           editMode={prefs.widgetsEditMode}
-          offset={prefs.widgetPositions.clock ?? { x: 0, y: 0 }}
+          desktopFocused={desktopFocused}
+          darkMode={darkMode}
+          position={resolvedPositions.clock}
           onDragEnd={handleWidgetDragEnd}
           onCardRef={setCardRef}
           onBoundsChange={reportInteractiveRects}
         >
           <div className="mb-2 flex items-center justify-between">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-white/75">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold opacity-75">
               <Clock className="h-3.5 w-3.5 text-[#007AFF]" />
               <span>Clock</span>
             </div>
@@ -523,7 +596,7 @@ export function Widgets() {
                   m === "both" ? "analog" : m === "analog" ? "digital" : "both",
                 )
               }
-              className="cursor-pointer rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-medium text-white/75 hover:bg-white/20 hover:text-white"
+              className="cursor-pointer rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-medium opacity-80 hover:bg-white/20 hover:opacity-100"
             >
               {clockMode === "both"
                 ? "Analog + Digital"
@@ -587,10 +660,10 @@ export function Widgets() {
 
             {clockMode !== "analog" && (
               <div className="flex flex-1 flex-col items-end justify-center">
-                <div className="text-xl font-bold tracking-tight text-white tabular-nums">
+                <div className="text-xl font-bold tracking-tight tabular-nums">
                   {digitalTime}
                 </div>
-                <div className="text-[11px] text-white/55">
+                <div className="text-[11px] opacity-55">
                   {Intl.DateTimeFormat().resolvedOptions().timeZone}
                 </div>
               </div>
@@ -604,13 +677,15 @@ export function Widgets() {
         <DraggableWidgetCard
           id="timer"
           editMode={prefs.widgetsEditMode}
-          offset={prefs.widgetPositions.timer ?? { x: 0, y: 0 }}
+          desktopFocused={desktopFocused}
+          darkMode={darkMode}
+          position={resolvedPositions.timer}
           onDragEnd={handleWidgetDragEnd}
           onCardRef={setCardRef}
           onBoundsChange={reportInteractiveRects}
         >
           <div className="mb-2 flex items-center justify-between">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-white/75">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold opacity-75">
               <Timer className="h-3.5 w-3.5 text-[#007AFF]" />
               <span>Timer</span>
             </div>
@@ -623,7 +698,7 @@ export function Widgets() {
                   className={`cursor-pointer rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors ${
                     durationSeconds === mins * 60
                       ? "bg-[#007AFF] text-white"
-                      : "bg-white/10 text-white/75 hover:bg-white/20"
+                      : "bg-white/10 opacity-75 hover:bg-white/20"
                   }`}
                 >
                   {mins}m
@@ -636,12 +711,12 @@ export function Widgets() {
             <div>
               <div
                 className={`text-2xl font-bold tracking-tight tabular-nums ${
-                  timerFinished ? "text-[#007AFF] animate-pulse" : "text-white"
+                  timerFinished ? "text-[#007AFF] animate-pulse" : ""
                 }`}
               >
                 {formatCountdown(remainingSeconds)}
               </div>
-              <div className="text-[10px] text-white/55">
+              <div className="text-[10px] opacity-55">
                 {timerFinished ? "Time's up!" : timerRunning ? "Counting down" : "Ready"}
               </div>
             </div>
@@ -673,7 +748,7 @@ export function Widgets() {
                   setTimerFinished(false);
                   setRemainingSeconds(durationSeconds);
                 }}
-                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white/80 hover:bg-white/20 hover:text-white"
+                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-white/10 opacity-85 hover:bg-white/20 hover:opacity-100"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
               </button>
@@ -694,13 +769,15 @@ export function Widgets() {
         <DraggableWidgetCard
           id="media"
           editMode={prefs.widgetsEditMode}
-          offset={prefs.widgetPositions.media ?? { x: 0, y: 0 }}
+          desktopFocused={desktopFocused}
+          darkMode={darkMode}
+          position={resolvedPositions.media}
           onDragEnd={handleWidgetDragEnd}
           onCardRef={setCardRef}
           onBoundsChange={reportInteractiveRects}
         >
           <div className="mb-2 flex items-center justify-between">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-white/75">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold opacity-75">
               <Disc3
                 className={`h-3.5 w-3.5 text-[#007AFF] ${
                   media.is_playing ? "animate-spin" : ""
@@ -708,17 +785,17 @@ export function Widgets() {
               />
               <span>Now Playing</span>
             </div>
-            <span className="text-[10px] text-white/50">
+            <span className="text-[10px] opacity-55">
               {media.is_playing ? "Playing" : media.has_session ? "Paused" : "Media Keys"}
             </span>
           </div>
 
           <div className="flex items-center justify-between gap-2.5">
             <div className="min-w-0 flex-1">
-              <div className="truncate text-xs font-semibold text-white">
+              <div className="truncate text-xs font-semibold">
                 {media.title}
               </div>
-              <div className="truncate text-[11px] text-white/60">{media.artist}</div>
+              <div className="truncate text-[11px] opacity-60">{media.artist}</div>
             </div>
 
             <div className="flex shrink-0 items-center gap-1">
@@ -726,7 +803,7 @@ export function Widgets() {
                 type="button"
                 aria-label="Previous track"
                 onClick={() => void handleMediaAction("prev")}
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white/85 hover:bg-white/20 hover:text-white"
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-white/10 opacity-85 hover:bg-white/20 hover:opacity-100"
               >
                 <SkipBack className="h-3.5 w-3.5" />
               </button>
@@ -746,7 +823,7 @@ export function Widgets() {
                 type="button"
                 aria-label="Next track"
                 onClick={() => void handleMediaAction("next")}
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-white/10 text-white/85 hover:bg-white/20 hover:text-white"
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-white/10 opacity-85 hover:bg-white/20 hover:opacity-100"
               >
                 <SkipForward className="h-3.5 w-3.5" />
               </button>

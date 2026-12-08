@@ -1,4 +1,5 @@
 use serde::Serialize;
+use tauri::{AppHandle, Emitter};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -332,7 +333,7 @@ fn read_dark_mode() -> bool {
 }
 
 #[tauri::command]
-pub fn set_dark_mode(enabled: bool) -> Result<bool, String> {
+pub fn set_dark_mode(app: AppHandle, enabled: bool) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
         let subkey = to_wide_null(PERSONALIZE_SUBKEY);
@@ -389,10 +390,12 @@ pub fn set_dark_mode(enabled: bool) -> Result<bool, String> {
             );
         }
 
+        let _ = app.emit("theme-changed", enabled);
         Ok(enabled)
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = app.emit("theme-changed", enabled);
         Ok(enabled)
     }
 }

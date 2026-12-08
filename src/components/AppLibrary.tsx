@@ -188,7 +188,7 @@ export function AppLibrary() {
 
   return (
     <div className="h-full w-full p-2 select-none">
-      <div className="flex h-full w-full flex-col overflow-hidden rounded-2xl border border-white/15 bg-neutral-900/90 text-white shadow-2xl backdrop-blur-2xl">
+      <div className="liquid-glass liquid-glass-dark flex h-full w-full flex-col overflow-hidden rounded-2xl text-white">
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3">
           <div className="flex items-center gap-2">

@@ -25,6 +25,7 @@ export interface MacShellPreferences {
   dockIconSize: number;
   dockMagnification: boolean;
   dockGlassOpacity: number;
+  dockShowRecents: boolean;
   menubarItems: MenuBarToolItem[];
   widgetsEnabled: WidgetEnabledMap;
   widgetsEditMode: boolean;
@@ -42,6 +43,25 @@ export interface PinnedAppRecord {
   path: string;
 }
 
+export interface RunningAppInfo {
+  exeName: string;
+  displayName: string;
+  hwndId: number;
+  isMinimized: boolean;
+}
+
+export interface WindowPreviewData {
+  hwnd_id: number;
+  title: string;
+  thumbnail_data_url: string;
+}
+
+export interface UserFolders {
+  downloads: string;
+  documents: string;
+  pictures: string;
+}
+
 export const DEFAULT_PREFERENCES: MacShellPreferences = {
   reserveMenubarSpace: true,
   autoHideMenubar: true,
@@ -49,6 +69,7 @@ export const DEFAULT_PREFERENCES: MacShellPreferences = {
   dockIconSize: 42,
   dockMagnification: true,
   dockGlassOpacity: 15,
+  dockShowRecents: true,
   menubarItems: [
     { id: "island", label: "Dynamic Island", kind: "metric", path: null, enabled: true },
     { id: "network", label: "Network Speed", kind: "metric", path: null, enabled: true },

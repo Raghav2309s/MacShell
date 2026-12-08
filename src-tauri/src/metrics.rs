@@ -107,11 +107,25 @@ fn read_battery_status() -> (Option<u8>, bool) {
     }
 }
 
+fn is_ignored_foreground_exe(exe: &str) -> bool {
+    matches!(
+        exe.trim().to_lowercase().as_str(),
+        "macshell.exe"
+            | "snippingtool.exe"
+            | "screenclippinghost.exe"
+            | "screensketch.exe"
+            | "searchhost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "lockapp.exe"
+    )
+}
+
 fn read_foreground_app(collector: &mut MetricsCollector) -> (String, String) {
     #[cfg(target_os = "windows")]
     {
         if let Some((exe, class_name, title)) = win32::get_foreground_window_info() {
-            if !exe.eq_ignore_ascii_case("macshell.exe") {
+            if !is_ignored_foreground_exe(&exe) {
                 let friendly = format_friendly_app_name(&exe, &class_name);
                 collector.last_active_app = friendly;
                 collector.last_window_title = title;

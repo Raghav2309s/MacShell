@@ -11,7 +11,8 @@
     "screenshot-preview",
     "genie-overlay",
     "app-library",
-    "settings"
+    "settings",
+    "spotlight"
   ],
   "permissions": [
     "core:default",

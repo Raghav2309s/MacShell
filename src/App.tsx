@@ -8,6 +8,7 @@ import MenuBar from "./components/MenuBar";
 import ScreenshotOverlay from "./components/ScreenshotOverlay";
 import ScreenshotPreview from "./components/ScreenshotPreview";
 import Settings from "./components/Settings";
+import Spotlight from "./components/Spotlight";
 import Widgets from "./components/Widgets";
 import "./App.css";
 
@@ -40,6 +41,8 @@ function App() {
         <AppLibrary />
       ) : windowLabel === "settings" ? (
         <Settings />
+      ) : windowLabel === "spotlight" ? (
+        <Spotlight />
       ) : (
         <Dock />
       )}

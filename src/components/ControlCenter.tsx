@@ -245,7 +245,11 @@ export function ControlCenter() {
 
   return (
     <div className="h-full w-full p-2 select-none">
-      <div className="flex h-full w-full flex-col justify-between rounded-2xl border border-white/15 bg-neutral-900/80 p-3 text-xs text-white shadow-2xl backdrop-blur-2xl">
+      <div
+        className={`liquid-glass flex h-full w-full flex-col justify-between rounded-2xl p-3 text-xs ${
+          state.dark_mode ? "liquid-glass-dark" : "liquid-glass-light"
+        }`}
+      >
         <div className="flex flex-col gap-2.5 overflow-y-auto pr-0.5">
           {isEditing ? (
             <div className="flex flex-col gap-2">

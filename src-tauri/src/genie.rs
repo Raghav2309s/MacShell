@@ -28,6 +28,8 @@ fn start_genie_for_hwnd(
     let (phys_x, phys_y, phys_w, phys_h) = win32::get_window_bounds(hwnd)
         .ok_or_else(|| "Failed to read target window bounds".to_string())?;
 
+    win32::cache_window_thumbnail_for_hwnd(hwnd);
+
     let snapshot_url =
         win32::capture_window_snapshot_data_url(hwnd, phys_x, phys_y, phys_w, phys_h)?;
 
@@ -92,7 +94,7 @@ fn dock_target_coords(app: &AppHandle, icon_viewport_x: Option<f64>) -> (f64, f6
         .unwrap_or(PhysicalPosition::new(0, 0));
     let dock_size = dock_win
         .outer_size()
-        .unwrap_or(PhysicalSize::new(1024, 260));
+        .unwrap_or(PhysicalSize::new(1160, 260));
 
     let dock_left_logical = (dock_pos.x - monitor_x) as f64 / scale_factor;
     let dock_top_logical = (dock_pos.y - monitor_y) as f64 / scale_factor;

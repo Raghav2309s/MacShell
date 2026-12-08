@@ -4,6 +4,7 @@ mod media;
 mod metrics;
 mod pinned;
 mod screenshot;
+mod spotlight;
 mod system_integration;
 mod win32;
 
@@ -21,16 +22,22 @@ use tauri_plugin_dialog::DialogExt;
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 #[cfg(target_os = "windows")]
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_SPACE,
+};
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::ABN_POSCHANGED;
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WM_DISPLAYCHANGE,
-    WM_SETTINGCHANGE, WNDPROC,
+    CallWindowProcW, DefWindowProcW, GetMessageW, SetWindowLongPtrW, GWLP_WNDPROC, MSG,
+    WM_DISPLAYCHANGE, WM_HOTKEY, WM_SETTINGCHANGE, WNDPROC,
 };
 
 const MENUBAR_HEIGHT: u32 = 34;
+const SPOTLIGHT_HOTKEY_ID: i32 = 1001;
 
 static CC_LAST_BLUR_HIDE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static SPOTLIGHT_LAST_BLUR_HIDE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 // Dock state
 static SMART_AUTO_HIDE_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -40,16 +47,19 @@ static DOCK_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static DOCK_IGNORING_CURSOR: AtomicBool = AtomicBool::new(false);
 static DOCK_INTERACTIVE_RECT: OnceLock<Mutex<Option<(f64, f64, f64, f64)>>> = OnceLock::new();
 
-// MenuBar auto-hide state
+// MenuBar auto-hide state with 350ms leave grace period
 static AUTO_HIDE_MENUBAR_ENABLED: AtomicBool = AtomicBool::new(true);
 static MENUBAR_CURRENTLY_HIDDEN: AtomicBool = AtomicBool::new(false);
 static MENUBAR_OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
 static MENUBAR_IGNORING_CURSOR: AtomicBool = AtomicBool::new(false);
+static MENUBAR_LEAVE_SINCE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
-// Widgets state
-static WIDGETS_EDIT_MODE: AtomicBool = AtomicBool::new(false);
+// Widgets state (full-desktop canvas with strict per-card hit-testing)
+static WIDGETS_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WIDGETS_IGNORING_CURSOR: AtomicBool = AtomicBool::new(false);
 static WIDGET_INTERACTIVE_RECTS: OnceLock<Mutex<Vec<(f64, f64, f64, f64)>>> = OnceLock::new();
+static DESKTOP_FOCUSED_STATE: AtomicBool = AtomicBool::new(true);
+static THUMB_CACHE_BUSY: AtomicBool = AtomicBool::new(false);
 
 // Tray menu check-item handles for live sync with Settings window
 static TRAY_START_ITEM: OnceLock<CheckMenuItem<tauri::Wry>> = OnceLock::new();
@@ -65,6 +75,14 @@ static REPOSITION_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn cc_last_blur_hide() -> &'static Mutex<Option<Instant>> {
     CC_LAST_BLUR_HIDE.get_or_init(|| Mutex::new(None))
+}
+
+fn spotlight_last_blur_hide() -> &'static Mutex<Option<Instant>> {
+    SPOTLIGHT_LAST_BLUR_HIDE.get_or_init(|| Mutex::new(None))
+}
+
+fn menubar_leave_since() -> &'static Mutex<Option<Instant>> {
+    MENUBAR_LEAVE_SINCE.get_or_init(|| Mutex::new(None))
 }
 
 fn dock_interactive_rect() -> &'static Mutex<Option<(f64, f64, f64, f64)>> {
@@ -88,6 +106,16 @@ fn set_dock_menu_open(open: bool) {
 #[tauri::command]
 fn set_menubar_overlay_open(open: bool) {
     MENUBAR_OVERLAY_OPEN.store(open, Ordering::SeqCst);
+    if open {
+        if let Ok(mut guard) = menubar_leave_since().lock() {
+            *guard = None;
+        }
+    }
+}
+
+#[tauri::command]
+fn set_widget_drag_active(active: bool) {
+    WIDGETS_DRAG_ACTIVE.store(active, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -117,7 +145,6 @@ fn update_preferences(
 
     AUTO_HIDE_MENUBAR_ENABLED.store(normalized.auto_hide_menubar, Ordering::SeqCst);
     SMART_AUTO_HIDE_ENABLED.store(normalized.smart_auto_hide_dock, Ordering::SeqCst);
-    WIDGETS_EDIT_MODE.store(normalized.widgets_edit_mode, Ordering::SeqCst);
 
     let should_reserve_appbar = !normalized.auto_hide_menubar && normalized.reserve_menubar_space;
     system_integration::set_appbar_reservation(&app, should_reserve_appbar);
@@ -132,6 +159,9 @@ fn update_preferences(
     if !normalized.auto_hide_menubar {
         MENUBAR_CURRENTLY_HIDDEN.store(false, Ordering::SeqCst);
         MENUBAR_IGNORING_CURSOR.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = menubar_leave_since().lock() {
+            *guard = None;
+        }
         if let Some(mb) = app.get_webview_window("menubar") {
             let _ = mb.set_ignore_cursor_events(false);
             let _ = mb.emit("menubar-autohide-changed", false);
@@ -208,7 +238,8 @@ fn position_control_center_window(window: &tauri::WebviewWindow) -> tauri::Resul
         let monitor_pos = monitor.position();
         let monitor_size = monitor.size();
 
-        let cc_width = (340.0 * scale_factor).round() as i32;
+        // Flush alignment: monitor_width - 320 - 12
+        let cc_width = (320.0 * scale_factor).round() as i32;
         let cc_height = (480.0 * scale_factor).round() as u32;
         let right_margin = (12.0 * scale_factor).round() as i32;
         let top_y = monitor_pos.y + (38.0 * scale_factor).round() as i32;
@@ -228,21 +259,15 @@ fn position_widgets_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     };
 
     if let Some(monitor) = monitor {
-        let scale_factor = monitor.scale_factor();
-        let monitor_pos = monitor.position();
         let work_area = monitor.work_area();
-
-        let x = monitor_pos.x + (16.0 * scale_factor).round() as i32;
-        let y = monitor_pos.y + (48.0 * scale_factor).round() as i32;
-        let width = (400.0 * scale_factor).round() as u32;
-        let max_height = (work_area.position.y + work_area.size.height as i32
-            - y
-            - (16.0 * scale_factor).round() as i32)
-            .max(360) as u32;
-        let height = ((720.0 * scale_factor).round() as u32).min(max_height);
-
-        window.set_size(Size::Physical(PhysicalSize::new(width, height)))?;
-        window.set_position(Position::Physical(PhysicalPosition::new(x, y)))?;
+        window.set_position(Position::Physical(PhysicalPosition::new(
+            work_area.position.x,
+            work_area.position.y,
+        )))?;
+        window.set_size(Size::Physical(PhysicalSize::new(
+            work_area.size.width.max(360),
+            work_area.size.height.max(360),
+        )))?;
         let _ = window.set_always_on_bottom(true);
     }
 
@@ -253,6 +278,7 @@ fn position_centered_modal(
     window: &tauri::WebviewWindow,
     logical_w: f64,
     logical_h: f64,
+    vertical_ratio: Option<f64>,
 ) -> tauri::Result<()> {
     let monitor = match window.primary_monitor()? {
         Some(m) => Some(m),
@@ -266,7 +292,10 @@ fn position_centered_modal(
         let pw = (logical_w * sf).round() as u32;
         let ph = (logical_h * sf).round() as u32;
         let x = pos.x + ((size.width as i32 - pw as i32) / 2);
-        let y = pos.y + ((size.height as i32 - ph as i32) / 2);
+        let y = match vertical_ratio {
+            Some(ratio) => pos.y + ((size.height as f64 * ratio).round() as i32),
+            None => pos.y + ((size.height as i32 - ph as i32) / 2),
+        };
         window.set_size(Size::Physical(PhysicalSize::new(pw, ph)))?;
         window.set_position(Position::Physical(PhysicalPosition::new(x, y)))?;
     }
@@ -275,11 +304,48 @@ fn position_centered_modal(
 }
 
 #[tauri::command]
+fn toggle_spotlight(app: AppHandle, tab: Option<String>) -> Result<bool, String> {
+    let window = app
+        .get_webview_window("spotlight")
+        .ok_or_else(|| "spotlight window not found".to_string())?;
+
+    if window.is_visible().unwrap_or(false) {
+        let _ = window.hide();
+        return Ok(false);
+    }
+
+    if let Ok(mut guard) = spotlight_last_blur_hide().lock() {
+        if let Some(hidden_at) = guard.take() {
+            if hidden_at.elapsed() < Duration::from_millis(220) {
+                return Ok(false);
+            }
+        }
+    }
+
+    position_centered_modal(&window, 640.0, 460.0, Some(0.18))
+        .map_err(|e| format!("Failed to position spotlight: {e}"))?;
+    window
+        .show()
+        .map_err(|e| format!("Failed to show spotlight: {e}"))?;
+    let _ = window.set_focus();
+    let _ = window.emit("spotlight-opened", tab.unwrap_or_else(|| "apps".into()));
+    Ok(true)
+}
+
+#[tauri::command]
+fn hide_spotlight(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("spotlight") {
+        let _ = window.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn open_app_library(app: AppHandle) -> Result<(), String> {
     let window = app
         .get_webview_window("app-library")
         .ok_or_else(|| "app-library window not found".to_string())?;
-    let _ = position_centered_modal(&window, 680.0, 500.0);
+    let _ = position_centered_modal(&window, 680.0, 500.0, None);
     window
         .show()
         .map_err(|e| format!("Failed to show app-library: {e}"))?;
@@ -301,7 +367,7 @@ fn open_settings_window(app: AppHandle) -> Result<(), String> {
     let window = app
         .get_webview_window("settings")
         .ok_or_else(|| "settings window not found".to_string())?;
-    let _ = position_centered_modal(&window, 700.0, 520.0);
+    let _ = position_centered_modal(&window, 700.0, 520.0, None);
     window
         .show()
         .map_err(|e| format!("Failed to show settings: {e}"))?;
@@ -405,6 +471,9 @@ fn poll_menubar_autohide(app: &AppHandle, cursor: Option<(i32, i32)>) {
         if MENUBAR_IGNORING_CURSOR.swap(false, Ordering::SeqCst) {
             let _ = mb_win.set_ignore_cursor_events(false);
         }
+        if let Ok(mut guard) = menubar_leave_since().lock() {
+            *guard = None;
+        }
         return;
     }
 
@@ -412,7 +481,11 @@ fn poll_menubar_autohide(app: &AppHandle, cursor: Option<(i32, i32)>) {
         .get_webview_window("control-center")
         .map(|w| w.is_visible().unwrap_or(false))
         .unwrap_or(false);
-    let overlay_open = MENUBAR_OVERLAY_OPEN.load(Ordering::SeqCst) || cc_visible;
+    let spotlight_visible = app
+        .get_webview_window("spotlight")
+        .map(|w| w.is_visible().unwrap_or(false))
+        .unwrap_or(false);
+    let overlay_open = MENUBAR_OVERLAY_OPEN.load(Ordering::SeqCst) || cc_visible || spotlight_visible;
 
     let monitor = mb_win
         .primary_monitor()
@@ -450,10 +523,19 @@ fn poll_menubar_autohide(app: &AppHandle, cursor: Option<(i32, i32)>) {
     };
 
     let was_hidden = MENUBAR_CURRENTLY_HIDDEN.load(Ordering::SeqCst);
-    let should_hide = if overlay_open || at_top_edge {
+    let should_hide = if overlay_open || at_top_edge || (!was_hidden && inside_mb) {
+        if let Ok(mut guard) = menubar_leave_since().lock() {
+            *guard = None;
+        }
         false
-    } else if !was_hidden && inside_mb {
-        false
+    } else if !was_hidden {
+        // 350ms hover-leave grace period so moving down into menus/Dynamic Island doesn't collapse it.
+        if let Ok(mut guard) = menubar_leave_since().lock() {
+            let start = guard.get_or_insert_with(Instant::now);
+            start.elapsed() >= Duration::from_millis(350)
+        } else {
+            true
+        }
     } else {
         true
     };
@@ -496,7 +578,7 @@ fn poll_dock_state(app: &AppHandle, cursor: Option<(i32, i32)>, check_overlap: b
         .unwrap_or(PhysicalPosition::new(0, 0));
     let dock_size = main_win
         .outer_size()
-        .unwrap_or(PhysicalSize::new(1024, 260));
+        .unwrap_or(PhysicalSize::new(1160, 260));
 
     let dock_left = dock_pos.x;
     let dock_top = dock_pos.y;
@@ -579,7 +661,6 @@ fn poll_widgets_click_through(app: &AppHandle, cursor: Option<(i32, i32)>) {
         return;
     }
 
-    let edit_mode = WIDGETS_EDIT_MODE.load(Ordering::SeqCst);
     let sf = widgets_win
         .current_monitor()
         .ok()
@@ -589,21 +670,15 @@ fn poll_widgets_click_through(app: &AppHandle, cursor: Option<(i32, i32)>) {
 
     let w_pos = widgets_win
         .outer_position()
-        .unwrap_or(PhysicalPosition::new(16, 48));
+        .unwrap_or(PhysicalPosition::new(0, 0));
 
-    let inside_card = match cursor {
-        Some((cx, cy)) => {
-            let lx = (cx - w_pos.x) as f64 / sf;
-            let ly = (cy - w_pos.y) as f64 / sf;
-            if edit_mode {
-                let w_size = widgets_win
-                    .outer_size()
-                    .unwrap_or(PhysicalSize::new(400, 720));
-                lx >= 0.0
-                    && lx <= w_size.width as f64 / sf
-                    && ly >= 0.0
-                    && ly <= w_size.height as f64 / sf
-            } else {
+    let inside_card = if WIDGETS_DRAG_ACTIVE.load(Ordering::SeqCst) {
+        true
+    } else {
+        match cursor {
+            Some((cx, cy)) => {
+                let lx = (cx - w_pos.x) as f64 / sf;
+                let ly = (cy - w_pos.y) as f64 / sf;
                 widget_interactive_rects()
                     .lock()
                     .ok()
@@ -614,14 +689,40 @@ fn poll_widgets_click_through(app: &AppHandle, cursor: Option<(i32, i32)>) {
                     })
                     .unwrap_or(false)
             }
+            None => false,
         }
-        None => false,
     };
 
     let should_ignore = !inside_card;
     if WIDGETS_IGNORING_CURSOR.swap(should_ignore, Ordering::SeqCst) != should_ignore {
         let _ = widgets_win.set_ignore_cursor_events(should_ignore);
     }
+}
+
+#[cfg(target_os = "windows")]
+fn start_spotlight_hotkey_thread(app: AppHandle) {
+    std::thread::spawn(move || {
+        let registered = unsafe {
+            RegisterHotKey(None, SPOTLIGHT_HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32)
+        };
+        if registered.is_err() {
+            return;
+        }
+
+        let mut msg = MSG::default();
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+            if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == SPOTLIGHT_HOTKEY_ID {
+                let app_clone = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let _ = toggle_spotlight(app_clone, None);
+                });
+            }
+        }
+
+        unsafe {
+            let _ = UnregisterHotKey(None, SPOTLIGHT_HOTKEY_ID);
+        }
+    });
 }
 
 #[cfg(target_os = "windows")]
@@ -637,6 +738,23 @@ fn start_window_guard_thread(app: AppHandle) {
             poll_menubar_autohide(&app, cursor);
             poll_dock_state(&app, cursor, tick % 3 == 0);
             poll_widgets_click_through(&app, cursor);
+
+            if tick % 3 == 0 {
+                let desk_focused = win32::is_desktop_focused();
+                if DESKTOP_FOCUSED_STATE.swap(desk_focused, Ordering::SeqCst) != desk_focused {
+                    if let Some(w) = app.get_webview_window("widgets") {
+                        let _ = w.emit("desktop-focus-changed", desk_focused);
+                    }
+                }
+            }
+
+            // Pre-cache active app window thumbnail periodically so minimizing via native `-` shows a real preview.
+            if tick % 24 == 0 && !THUMB_CACHE_BUSY.swap(true, Ordering::SeqCst) {
+                std::thread::spawn(|| {
+                    win32::cache_topmost_window_thumbnail();
+                    THUMB_CACHE_BUSY.store(false, Ordering::SeqCst);
+                });
+            }
 
             if tick % 6 == 0 && !AUTO_HIDE_MENUBAR_ENABLED.load(Ordering::SeqCst) {
                 if let Some(menubar_win) = app.get_webview_window("menubar") {
@@ -743,7 +861,7 @@ fn position_dock_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
         let window_size = match window.outer_size() {
             Ok(size) if size.width > 0 && size.height > 0 => size,
             _ => PhysicalSize::new(
-                (1024.0 * scale_factor).round() as u32,
+                (1160.0 * scale_factor).round() as u32,
                 (260.0 * scale_factor).round() as u32,
             ),
         };
@@ -786,11 +904,12 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let prefs = system_integration::load_preferences(app.handle());
     AUTO_HIDE_MENUBAR_ENABLED.store(prefs.auto_hide_menubar, Ordering::SeqCst);
     SMART_AUTO_HIDE_ENABLED.store(prefs.smart_auto_hide_dock, Ordering::SeqCst);
-    WIDGETS_EDIT_MODE.store(prefs.widgets_edit_mode, Ordering::SeqCst);
 
     let toggle_item = MenuItemBuilder::with_id("toggle_dock", "Show/Hide Dock").build(app)?;
     let toggle_widgets_item =
         MenuItemBuilder::with_id("toggle_widgets", "Show/Hide Widgets").build(app)?;
+    let spotlight_item =
+        MenuItemBuilder::with_id("open_spotlight", "Spotlight Search (Alt+Space)").build(app)?;
     let pin_item = MenuItemBuilder::with_id("pin_app", "Pin App...").build(app)?;
     let settings_item = MenuItemBuilder::with_id("open_settings", "Settings...").build(app)?;
 
@@ -817,6 +936,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let _ = TRAY_SMART_HIDE_ITEM.set(smart_autohide_item.clone());
 
     let menu = MenuBuilder::new(app)
+        .item(&spotlight_item)
         .item(&toggle_item)
         .item(&toggle_widgets_item)
         .item(&pin_item)
@@ -838,6 +958,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .tooltip("MacShell")
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id().as_ref() {
+            "open_spotlight" => {
+                let _ = toggle_spotlight(app.clone(), None);
+            }
             "toggle_dock" => toggle_dock_visibility(app),
             "toggle_widgets" => {
                 let _ = toggle_widgets(app.clone());
@@ -959,7 +1082,25 @@ pub fn run() {
                     }
                 });
             }
+            if let Some(spot_window) = app.get_webview_window("spotlight") {
+                let _ = position_centered_modal(&spot_window, 640.0, 460.0, Some(0.18));
+                let spot_clone = spot_window.clone();
+                spot_window.on_window_event(move |event| {
+                    if let WindowEvent::Focused(false) = event {
+                        if spot_clone.is_visible().unwrap_or(false) {
+                            if let Ok(mut guard) = spotlight_last_blur_hide().lock() {
+                                *guard = Some(Instant::now());
+                            }
+                            let _ = spot_clone.hide();
+                        }
+                    }
+                });
+            }
+
             setup_tray(app)?;
+            spotlight::start_clipboard_monitor();
+            #[cfg(target_os = "windows")]
+            start_spotlight_hotkey_thread(app.handle().clone());
             #[cfg(target_os = "windows")]
             start_window_guard_thread(app.handle().clone());
             Ok(())
@@ -968,12 +1109,15 @@ pub fn run() {
             launch_app,
             set_dock_menu_open,
             set_menubar_overlay_open,
+            set_widget_drag_active,
             report_dock_interactive_rect,
             report_widget_interactive_rects,
             update_preferences,
             set_menubar_height,
             toggle_control_center,
             hide_control_center,
+            toggle_spotlight,
+            hide_spotlight,
             toggle_widgets,
             toggle_dock,
             open_app_library,
@@ -986,11 +1130,24 @@ pub fn run() {
             system_integration::toggle_start_with_windows,
             win32::get_exe_icon,
             win32::get_running_apps,
+            win32::get_running_apps_detailed,
+            win32::get_minimized_windows,
+            win32::focus_window_by_hwnd,
             win32::focus_or_launch_app,
+            win32::maximize_active_window,
+            win32::close_active_window,
+            win32::is_desktop_focused,
+            win32::get_user_folders,
             win32::get_window_preview,
             win32::close_app_window,
             win32::scan_installed_apps,
             win32::resolve_process_candidates,
+            spotlight::search_files,
+            spotlight::get_clipboard_history,
+            spotlight::copy_clipboard_item,
+            spotlight::lock_workstation,
+            spotlight::open_recycle_bin,
+            spotlight::empty_recycle_bin,
             pinned::get_pinned_apps,
             pinned::add_pinned_app,
             pinned::remove_pinned_app,

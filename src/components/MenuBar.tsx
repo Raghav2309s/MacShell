@@ -12,6 +12,7 @@ import {
   Cpu,
   MemoryStick,
   PlugZap,
+  Search,
   SlidersHorizontal,
   Sparkles,
   X,
@@ -75,6 +76,7 @@ function formatMenuClock(date: Date): string {
 
 export function MenuBar() {
   const [prefs, setPrefs] = useState<MacShellPreferences>(DEFAULT_PREFERENCES);
+  const [darkMode, setDarkMode] = useState(true);
   const [customIcons, setCustomIcons] = useState<Record<string, string>>({});
   const [metrics, setMetrics] = useState<SystemMetrics>(INITIAL_METRICS);
   const [clock, setClock] = useState<string>(() => formatMenuClock(new Date()));
@@ -115,9 +117,15 @@ export function MenuBar() {
 
   useEffect(() => {
     let cancelled = false;
-    void invoke<MacShellPreferences>("get_preferences")
-      .then((loaded) => {
-        if (!cancelled) setPrefs(loaded);
+    void Promise.all([
+      invoke<MacShellPreferences>("get_preferences"),
+      invoke<{ dark_mode: boolean }>("get_control_center_state"),
+    ])
+      .then(([loaded, cc]) => {
+        if (!cancelled) {
+          setPrefs(loaded);
+          setDarkMode(cc.dark_mode);
+        }
       })
       .catch(() => {});
 
@@ -127,6 +135,10 @@ export function MenuBar() {
         if (!cancelled) setPrefs(event.payload);
       },
     );
+
+    const unlistenTheme = listen<boolean>("theme-changed", (event) => {
+      if (!cancelled) setDarkMode(event.payload);
+    });
 
     const unlistenAutoHide = listen<boolean>(
       "menubar-autohide-changed",
@@ -144,6 +156,7 @@ export function MenuBar() {
     return () => {
       cancelled = true;
       void unlistenPrefs.then((u) => u());
+      void unlistenTheme.then((u) => u());
       void unlistenAutoHide.then((u) => u());
     };
   }, []);
@@ -289,13 +302,21 @@ export function MenuBar() {
     });
   };
 
+  const handleOpenSpotlight = (tab = "apps") => {
+    setOpenMenu(null);
+    setIslandExpanded(false);
+    void invoke("toggle_spotlight", { tab }).catch((err) => {
+      console.error("Failed to toggle Spotlight:", err);
+    });
+  };
+
   const menus: Record<MenuKey, MenuItemAction[]> = {
     MacShell: [
       {
         label: "About MacShell",
         action: () => {
           setOpenMenu(null);
-          showIslandActivity("MacShell v1.1 • Windows Desktop Shell", 3500);
+          showIslandActivity("MacShell v2.0 • Liquid Glass Shell", 3500);
         },
       },
       {
@@ -337,17 +358,17 @@ export function MenuBar() {
     ],
     File: [
       {
-        label: "Open File Explorer",
+        label: "New Explorer Window",
         shortcut: "Win+E",
         action: () => launchTarget("explorer.exe"),
       },
       {
-        label: "Open Terminal",
+        label: "New Terminal Window",
         shortcut: "Win+T",
         action: () => launchTarget("wt.exe"),
       },
       {
-        label: "Open Notepad",
+        label: "New Note",
         action: () => launchTarget("notepad.exe"),
       },
       {
@@ -360,6 +381,11 @@ export function MenuBar() {
     ],
     Edit: [
       {
+        label: "Clipboard History...",
+        shortcut: "Alt+Space",
+        action: () => handleOpenSpotlight("clipboard"),
+      },
+      {
         label: "Windows Settings",
         shortcut: "Win+I",
         action: () => launchTarget("ms-settings:"),
@@ -370,6 +396,11 @@ export function MenuBar() {
       },
     ],
     View: [
+      {
+        label: "Spotlight Search...",
+        shortcut: "Alt+Space",
+        action: () => handleOpenSpotlight("apps"),
+      },
       {
         label: islandExpanded ? "Collapse Dynamic Island" : "Expand Dynamic Island",
         action: () => {
@@ -403,9 +434,19 @@ export function MenuBar() {
         },
       },
       {
-        label: "Open Task Manager",
-        shortcut: "Ctrl+Shift+Esc",
-        action: () => launchTarget("taskmgr.exe"),
+        label: "Maximize / Restore",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("maximize_active_window");
+        },
+      },
+      {
+        label: "Close",
+        shortcut: "Alt+F4",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("close_active_window");
+        },
       },
       {
         label: "Control Center",
@@ -421,10 +462,10 @@ export function MenuBar() {
     ],
     Help: [
       {
-        label: "About MacShell",
+        label: "About MacShell v2.0",
         action: () => {
           setOpenMenu(null);
-          showIslandActivity("MacShell v1.1 • Windows Desktop Shell", 3500);
+          showIslandActivity("MacShell v2.0 • Alt+Space for Spotlight", 3500);
         },
       },
     ],
@@ -447,18 +488,22 @@ export function MenuBar() {
           exit={{ opacity: 0, y: -4, scale: 0.98 }}
           transition={{ duration: 0.12 }}
           onMouseDown={(e) => e.stopPropagation()}
-          className="absolute left-0 top-8 z-40 min-w-[215px] rounded-xl border border-white/15 bg-neutral-900/92 p-1.5 shadow-2xl backdrop-blur-2xl"
+          className={`liquid-glass absolute left-0 top-8 z-40 min-w-[218px] rounded-xl p-1.5 ${
+            darkMode ? "liquid-glass-dark" : "liquid-glass-light"
+          }`}
         >
           {menus[menuKey].map((item) => (
             <button
               key={item.label}
               type="button"
               onClick={item.action}
-              className="flex w-full cursor-pointer items-center justify-between gap-4 rounded-lg px-2.5 py-1.5 text-left text-xs text-white/90 transition-colors hover:bg-[#007AFF] hover:text-white focus:outline-none"
+              className={`flex w-full cursor-pointer items-center justify-between gap-4 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[#007AFF] hover:text-white focus:outline-none ${
+                darkMode ? "text-white/90" : "text-neutral-900"
+              }`}
             >
               <span>{item.label}</span>
               {item.shortcut && (
-                <span className="text-[10px] text-white/55">{item.shortcut}</span>
+                <span className="text-[10px] opacity-60">{item.shortcut}</span>
               )}
             </button>
           ))}
@@ -476,7 +521,7 @@ export function MenuBar() {
           type="button"
           title={`Launch ${item.label}`}
           onClick={() => launchTarget(item.path!)}
-          className="flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-white/10 px-2 py-0.5 text-[11px] font-medium text-white/90 transition-colors hover:bg-white/20 hover:text-white"
+          className="flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-white/10 px-2 py-0.5 text-[11px] font-medium transition-colors hover:bg-white/20"
         >
           {iconUrl ? (
             <img
@@ -499,7 +544,7 @@ export function MenuBar() {
           <div
             key={item.id}
             title="Network Download Speed"
-            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white/85"
+            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 opacity-90"
           >
             <ArrowDown className="h-3 w-3 text-sky-400" />
             <span className="tabular-nums">
@@ -512,7 +557,7 @@ export function MenuBar() {
           <div
             key={item.id}
             title="CPU Usage"
-            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white/85"
+            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 opacity-90"
           >
             <Cpu className="h-3 w-3 text-emerald-400" />
             <span className="tabular-nums">
@@ -525,7 +570,7 @@ export function MenuBar() {
           <div
             key={item.id}
             title="Memory Usage"
-            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white/85"
+            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 opacity-90"
           >
             <MemoryStick className="h-3 w-3 text-violet-400" />
             <span className="tabular-nums">
@@ -544,14 +589,14 @@ export function MenuBar() {
                   : "On Battery"
                 : "AC Power"
             }
-            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white/90"
+            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 opacity-95"
           >
             {metrics.battery_percent !== null ? (
               <>
                 {metrics.is_charging ? (
                   <BatteryCharging className="h-3.5 w-3.5 text-emerald-400" />
                 ) : (
-                  <Battery className="h-3.5 w-3.5 text-white/85" />
+                  <Battery className="h-3.5 w-3.5" />
                 )}
                 <span className="tabular-nums">{metrics.battery_percent}%</span>
               </>
@@ -583,16 +628,19 @@ export function MenuBar() {
           setIslandExpanded(false);
         }
       }}
-      onMouseLeave={() => {
-        if (openMenu !== null) {
-          setOpenMenu(null);
-        }
-      }}
     >
-      {/* Top 34px Frosted-Glass Menu Bar */}
+      {/* Top 34px Liquid Glass Menu Bar */}
       <header
         onMouseDown={(e) => e.stopPropagation()}
-        className="relative z-20 flex h-[34px] w-full items-center justify-between border-b border-white/10 bg-black/45 px-3 text-xs text-white backdrop-blur-xl"
+        style={{
+          backdropFilter: "blur(28px) saturate(180%)",
+          WebkitBackdropFilter: "blur(28px) saturate(180%)",
+        }}
+        className={`relative z-20 flex h-[34px] w-full items-center justify-between border-b px-3 text-xs ${
+          darkMode
+            ? "border-white/15 bg-black/50 text-white"
+            : "border-white/50 bg-white/65 text-neutral-900"
+        }`}
       >
         {/* Left: MacShell Icon + Active Foreground App + Menus */}
         <div className="flex items-center gap-1">
@@ -611,8 +659,8 @@ export function MenuBar() {
               }}
               className={`flex cursor-pointer items-center justify-center rounded-md px-1.5 py-1 transition-colors focus:outline-none ${
                 openMenu === "MacShell"
-                  ? "bg-white/20 text-white"
-                  : "text-white/95 hover:bg-white/15"
+                  ? "bg-white/25"
+                  : "hover:bg-white/15"
               }`}
             >
               <Command className="h-3.5 w-3.5" strokeWidth={2.2} />
@@ -620,7 +668,7 @@ export function MenuBar() {
             {renderDropdown("MacShell")}
           </div>
 
-          <span className="max-w-[160px] truncate px-1.5 font-semibold tracking-tight text-white">
+          <span className="max-w-[160px] truncate px-1.5 font-semibold tracking-tight">
             {metrics.active_app_name}
           </span>
 
@@ -641,9 +689,7 @@ export function MenuBar() {
                       }
                     }}
                     className={`cursor-pointer rounded-md px-2 py-1 font-medium transition-colors focus:outline-none ${
-                      isSelected
-                        ? "bg-white/20 text-white"
-                        : "text-white/85 hover:bg-white/10 hover:text-white"
+                      isSelected ? "bg-white/25" : "opacity-85 hover:bg-white/15 hover:opacity-100"
                     }`}
                   >
                     {key}
@@ -655,20 +701,30 @@ export function MenuBar() {
           </nav>
         </div>
 
-        {/* Right: Customizable Telemetry + Custom Quick-Launch Pills + Control Center + Clock */}
-        <div className="flex items-center gap-2 text-[11px] font-medium text-white/90">
+        {/* Right: Customizable Telemetry + Quick-Launch Pills + Spotlight + Control Center + Clock */}
+        <div className="flex items-center gap-2 text-[11px] font-medium">
           {rightBarItems.map(renderRightToolItem)}
+
+          <button
+            type="button"
+            aria-label="Spotlight Search"
+            title="Spotlight Search (Alt+Space)"
+            onClick={() => handleOpenSpotlight("apps")}
+            className="flex cursor-pointer items-center justify-center rounded-md p-1 opacity-85 transition-colors hover:bg-white/15 hover:opacity-100 focus:outline-none"
+          >
+            <Search className="h-3.5 w-3.5" />
+          </button>
 
           <button
             type="button"
             aria-label="Toggle Control Center"
             onClick={handleToggleControlCenter}
-            className="flex cursor-pointer items-center justify-center rounded-md p-1 text-white/85 transition-colors hover:bg-white/15 hover:text-white focus:outline-none"
+            className="flex cursor-pointer items-center justify-center rounded-md p-1 opacity-85 transition-colors hover:bg-white/15 hover:opacity-100 focus:outline-none"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
           </button>
 
-          <span className="whitespace-nowrap pl-0.5 font-medium text-white/95 tabular-nums">
+          <span className="whitespace-nowrap pl-0.5 font-medium tabular-nums">
             {clock}
           </span>
         </div>

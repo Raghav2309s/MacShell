@@ -190,7 +190,7 @@ export function Settings() {
 
   return (
     <div className="h-full w-full p-2 select-none">
-      <div className="flex h-full w-full overflow-hidden rounded-2xl border border-white/15 bg-neutral-900/90 text-xs text-white shadow-2xl backdrop-blur-2xl">
+      <div className="liquid-glass liquid-glass-dark flex h-full w-full overflow-hidden rounded-2xl text-xs text-white">
         {/* Sidebar */}
         <aside className="flex w-[190px] shrink-0 flex-col justify-between border-r border-white/10 bg-black/25 p-3">
           <div>
@@ -200,7 +200,7 @@ export function Settings() {
               </span>
               <div>
                 <div className="text-xs font-semibold text-white">MacShell</div>
-                <div className="text-[10px] text-white/50">Settings v1.1</div>
+                <div className="text-[10px] text-white/50">Settings v2.0</div>
               </div>
             </div>
 
@@ -350,7 +350,7 @@ export function Settings() {
                   <div>
                     <div className="font-semibold text-white">Cursor Magnification</div>
                     <div className="text-[11px] text-white/55">
-                      Smooth Framer Motion spring zoom on icon hover
+                      Parabolic cosine zoom on icon hover
                     </div>
                   </div>
                   <ToggleSwitch
@@ -358,6 +358,24 @@ export function Settings() {
                     checked={prefs.dockMagnification}
                     onChange={(v) =>
                       commitPreferences({ ...prefs, dockMagnification: v })
+                    }
+                  />
+                </div>
+
+                <div className="flex items-center justify-between rounded-xl border border-white/10 bg-white/5 px-4 py-3">
+                  <div>
+                    <div className="font-semibold text-white">
+                      Show Recent Apps Zone
+                    </div>
+                    <div className="text-[11px] text-white/55">
+                      Display up to 3 recently launched apps in middle Dock zone
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    ariaLabel="Show Recent Apps Zone"
+                    checked={prefs.dockShowRecents}
+                    onChange={(v) =>
+                      commitPreferences({ ...prefs, dockShowRecents: v })
                     }
                   />
                 </div>
