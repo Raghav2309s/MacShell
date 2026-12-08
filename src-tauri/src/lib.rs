@@ -2,7 +2,9 @@ mod controls;
 mod genie;
 mod media;
 mod metrics;
+mod notifications;
 mod pinned;
+mod quicklook;
 mod screenshot;
 mod spotlight;
 mod system_integration;
@@ -23,7 +25,8 @@ use tauri_plugin_dialog::DialogExt;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_SPACE,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    VK_LBUTTON, VK_OEM_3, VK_SPACE, VK_UP,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::ABN_POSCHANGED;
@@ -35,9 +38,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const MENUBAR_HEIGHT: u32 = 34;
 const SPOTLIGHT_HOTKEY_ID: i32 = 1001;
+const MISSION_CONTROL_HOTKEY_ID: i32 = 1002;
+const SWITCHER_HOTKEY_ID: i32 = 1003;
 
 static CC_LAST_BLUR_HIDE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static SPOTLIGHT_LAST_BLUR_HIDE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static NOTIFICATION_DRAWER_LAST_BLUR_HIDE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static MISSION_CONTROL_LAST_BLUR_HIDE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static MISSION_CONTROL_ACTIVE_MODE: OnceLock<Mutex<String>> = OnceLock::new();
 
 // Dock state
 static SMART_AUTO_HIDE_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -73,12 +81,34 @@ static MENUBAR_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 #[cfg(target_os = "windows")]
 static REPOSITION_PENDING: AtomicBool = AtomicBool::new(false);
 
-fn cc_last_blur_hide() -> &'static Mutex<Option<Instant>> {
-    CC_LAST_BLUR_HIDE.get_or_init(|| Mutex::new(None))
+fn blur_guard_slot(slot: &OnceLock<Mutex<Option<Instant>>>) -> &Mutex<Option<Instant>> {
+    slot.get_or_init(|| Mutex::new(None))
 }
 
-fn spotlight_last_blur_hide() -> &'static Mutex<Option<Instant>> {
-    SPOTLIGHT_LAST_BLUR_HIDE.get_or_init(|| Mutex::new(None))
+fn was_recently_blur_hidden(slot: &OnceLock<Mutex<Option<Instant>>>) -> bool {
+    if let Ok(mut guard) = blur_guard_slot(slot).lock() {
+        if let Some(hidden_at) = guard.take() {
+            return hidden_at.elapsed() < Duration::from_millis(220);
+        }
+    }
+    false
+}
+
+fn attach_blur_auto_hide(
+    window: &tauri::WebviewWindow,
+    slot: &'static OnceLock<Mutex<Option<Instant>>>,
+) {
+    let win_clone = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::Focused(false) = event {
+            if win_clone.is_visible().unwrap_or(false) {
+                if let Ok(mut guard) = blur_guard_slot(slot).lock() {
+                    *guard = Some(Instant::now());
+                }
+                let _ = win_clone.hide();
+            }
+        }
+    });
 }
 
 fn menubar_leave_since() -> &'static Mutex<Option<Instant>> {
@@ -314,12 +344,8 @@ fn toggle_spotlight(app: AppHandle, tab: Option<String>) -> Result<bool, String>
         return Ok(false);
     }
 
-    if let Ok(mut guard) = spotlight_last_blur_hide().lock() {
-        if let Some(hidden_at) = guard.take() {
-            if hidden_at.elapsed() < Duration::from_millis(220) {
-                return Ok(false);
-            }
-        }
+    if was_recently_blur_hidden(&SPOTLIGHT_LAST_BLUR_HIDE) {
+        return Ok(false);
     }
 
     position_centered_modal(&window, 640.0, 460.0, Some(0.18))
@@ -357,6 +383,169 @@ fn open_app_library(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn hide_app_library(app: AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("app-library") {
+        let _ = window.hide();
+    }
+    Ok(())
+}
+
+fn position_notification_drawer_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let monitor = match window.primary_monitor()? {
+        Some(m) => Some(m),
+        None => window.current_monitor()?,
+    };
+
+    if let Some(monitor) = monitor {
+        let sf = monitor.scale_factor();
+        let monitor_pos = monitor.position();
+        let monitor_size = monitor.size();
+        let work_area = monitor.work_area();
+
+        let drawer_width = (356.0 * sf).round() as i32;
+        let right_margin = (8.0 * sf).round() as i32;
+        let top_y = monitor_pos.y + (38.0 * sf).round() as i32;
+        let bottom_limit = work_area.position.y + work_area.size.height as i32 - (8.0 * sf).round() as i32;
+        let drawer_height = (bottom_limit - top_y).max((420.0 * sf).round() as i32) as u32;
+        let x = monitor_pos.x + monitor_size.width as i32 - drawer_width - right_margin;
+
+        window.set_size(Size::Physical(PhysicalSize::new(
+            drawer_width as u32,
+            drawer_height,
+        )))?;
+        window.set_position(Position::Physical(PhysicalPosition::new(x, top_y)))?;
+    }
+
+    Ok(())
+}
+
+fn position_mission_control_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let monitor = match window.primary_monitor()? {
+        Some(m) => Some(m),
+        None => window.current_monitor()?,
+    };
+
+    if let Some(monitor) = monitor {
+        let pos = monitor.position();
+        let size = monitor.size();
+        window.set_position(Position::Physical(PhysicalPosition::new(pos.x, pos.y)))?;
+        window.set_size(Size::Physical(PhysicalSize::new(
+            size.width.max(640),
+            size.height.max(480),
+        )))?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_notification_drawer(app: AppHandle) -> Result<bool, String> {
+    if let Some(cc) = app.get_webview_window("control-center") {
+        let _ = cc.hide();
+    }
+
+    let window = app
+        .get_webview_window("notification-drawer")
+        .ok_or_else(|| "notification-drawer window not found".to_string())?;
+
+    if window.is_visible().unwrap_or(false) {
+        let _ = window.hide();
+        return Ok(false);
+    }
+
+    if was_recently_blur_hidden(&NOTIFICATION_DRAWER_LAST_BLUR_HIDE) {
+        return Ok(false);
+    }
+
+    position_notification_drawer_window(&window)
+        .map_err(|e| format!("Failed to position notification-drawer: {e}"))?;
+    window
+        .show()
+        .map_err(|e| format!("Failed to show notification-drawer: {e}"))?;
+    let _ = window.set_focus();
+    let _ = window.emit("notification-drawer-opened", ());
+    Ok(true)
+}
+
+#[tauri::command]
+fn hide_notification_drawer(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("notification-drawer") {
+        let _ = window.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_mission_control(app: AppHandle, mode: Option<String>) -> Result<bool, String> {
+    let next_mode = mode.unwrap_or_else(|| "expose".to_string());
+    let window = app
+        .get_webview_window("mission-control")
+        .ok_or_else(|| "mission-control window not found".to_string())?;
+
+    let is_visible = window.is_visible().unwrap_or(false);
+    if is_visible {
+        let current_mode = MISSION_CONTROL_ACTIVE_MODE
+            .get_or_init(|| Mutex::new("expose".to_string()))
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "expose".to_string());
+
+        if next_mode == "switcher" && current_mode == "switcher" {
+            let _ = window.emit("mission-control-cycle", ());
+            let _ = window.set_focus();
+            return Ok(true);
+        }
+
+        if next_mode == current_mode {
+            let _ = window.hide();
+            return Ok(false);
+        }
+    }
+
+    if !is_visible && was_recently_blur_hidden(&MISSION_CONTROL_LAST_BLUR_HIDE) {
+        return Ok(false);
+    }
+
+    if let Ok(mut guard) = MISSION_CONTROL_ACTIVE_MODE
+        .get_or_init(|| Mutex::new("expose".to_string()))
+        .lock()
+    {
+        *guard = next_mode.clone();
+    }
+
+    position_mission_control_window(&window)
+        .map_err(|e| format!("Failed to position mission-control: {e}"))?;
+    window
+        .show()
+        .map_err(|e| format!("Failed to show mission-control: {e}"))?;
+    let _ = window.set_focus();
+    let _ = window.emit("mission-control-opened", next_mode);
+    Ok(true)
+}
+
+#[tauri::command]
+fn hide_mission_control(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("mission-control") {
+        let _ = window.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_quicklook(app: AppHandle, path: String) -> Result<(), String> {
+    let window = app
+        .get_webview_window("quicklook")
+        .ok_or_else(|| "quicklook window not found".to_string())?;
+    let _ = position_centered_modal(&window, 740.0, 540.0, None);
+    window
+        .show()
+        .map_err(|e| format!("Failed to show quicklook: {e}"))?;
+    let _ = window.set_focus();
+    let _ = window.emit("quicklook-open", path);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_quicklook(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("quicklook") {
         let _ = window.hide();
     }
     Ok(())
@@ -485,7 +674,14 @@ fn poll_menubar_autohide(app: &AppHandle, cursor: Option<(i32, i32)>) {
         .get_webview_window("spotlight")
         .map(|w| w.is_visible().unwrap_or(false))
         .unwrap_or(false);
-    let overlay_open = MENUBAR_OVERLAY_OPEN.load(Ordering::SeqCst) || cc_visible || spotlight_visible;
+    let nd_visible = app
+        .get_webview_window("notification-drawer")
+        .map(|w| w.is_visible().unwrap_or(false))
+        .unwrap_or(false);
+    let overlay_open = MENUBAR_OVERLAY_OPEN.load(Ordering::SeqCst)
+        || cc_visible
+        || spotlight_visible
+        || nd_visible;
 
     let monitor = mb_win
         .primary_monitor()
@@ -508,11 +704,21 @@ fn poll_menubar_autohide(app: &AppHandle, cursor: Option<(i32, i32)>) {
         .unwrap_or(PhysicalSize::new(monitor_size.width, 34));
 
     let top_trigger_px = (3.0 * sf).round().max(3.0) as i32;
+    let drag_active = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+    let center_x = monitor_pos.x + (monitor_size.width as i32 / 2);
+    let notch_half_w = (230.0 * sf).round() as i32;
+    let drag_top_px = (28.0 * sf).round() as i32;
+
     let (at_top_edge, inside_mb) = match cursor {
         Some((cx, cy)) => {
-            let top_hit = cy <= monitor_pos.y + top_trigger_px
+            let normal_hit = cy <= monitor_pos.y + top_trigger_px
                 && cx >= monitor_pos.x
                 && cx <= monitor_pos.x + monitor_size.width as i32;
+            let drag_notch_hit = drag_active
+                && cy <= monitor_pos.y + drag_top_px
+                && cx >= center_x - notch_half_w
+                && cx <= center_x + notch_half_w;
+            let top_hit = normal_hit || drag_notch_hit;
             let in_mb = cx >= mb_pos.x
                 && cx <= mb_pos.x + mb_size.width as i32
                 && cy >= mb_pos.y
@@ -702,25 +908,64 @@ fn poll_widgets_click_through(app: &AppHandle, cursor: Option<(i32, i32)>) {
 #[cfg(target_os = "windows")]
 fn start_spotlight_hotkey_thread(app: AppHandle) {
     std::thread::spawn(move || {
-        let registered = unsafe {
+        let spot_ok = unsafe {
             RegisterHotKey(None, SPOTLIGHT_HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32)
-        };
-        if registered.is_err() {
+        }
+        .is_ok();
+        let mc_ok = unsafe {
+            RegisterHotKey(
+                None,
+                MISSION_CONTROL_HOTKEY_ID,
+                MOD_CONTROL | MOD_NOREPEAT,
+                VK_UP.0 as u32,
+            )
+        }
+        .is_ok();
+        let switcher_ok = unsafe {
+            RegisterHotKey(
+                None,
+                SWITCHER_HOTKEY_ID,
+                MOD_ALT | MOD_NOREPEAT,
+                VK_OEM_3.0 as u32,
+            )
+        }
+        .is_ok();
+
+        if !spot_ok && !mc_ok && !switcher_ok {
             return;
         }
 
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-            if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == SPOTLIGHT_HOTKEY_ID {
+            if msg.message == WM_HOTKEY {
+                let id = msg.wParam.0 as i32;
                 let app_clone = app.clone();
-                let _ = app.run_on_main_thread(move || {
-                    let _ = toggle_spotlight(app_clone, None);
-                });
+                if id == SPOTLIGHT_HOTKEY_ID {
+                    let _ = app.run_on_main_thread(move || {
+                        let _ = toggle_spotlight(app_clone, None);
+                    });
+                } else if id == MISSION_CONTROL_HOTKEY_ID {
+                    let _ = app.run_on_main_thread(move || {
+                        let _ = open_mission_control(app_clone, Some("expose".to_string()));
+                    });
+                } else if id == SWITCHER_HOTKEY_ID {
+                    let _ = app.run_on_main_thread(move || {
+                        let _ = open_mission_control(app_clone, Some("switcher".to_string()));
+                    });
+                }
             }
         }
 
         unsafe {
-            let _ = UnregisterHotKey(None, SPOTLIGHT_HOTKEY_ID);
+            if spot_ok {
+                let _ = UnregisterHotKey(None, SPOTLIGHT_HOTKEY_ID);
+            }
+            if mc_ok {
+                let _ = UnregisterHotKey(None, MISSION_CONTROL_HOTKEY_ID);
+            }
+            if switcher_ok {
+                let _ = UnregisterHotKey(None, SWITCHER_HOTKEY_ID);
+            }
         }
     });
 }
@@ -784,6 +1029,10 @@ fn start_window_guard_thread(app: AppHandle) {
 
 #[tauri::command]
 fn toggle_control_center(app: AppHandle) -> Result<bool, String> {
+    if let Some(nd) = app.get_webview_window("notification-drawer") {
+        let _ = nd.hide();
+    }
+
     let window = app
         .get_webview_window("control-center")
         .ok_or_else(|| "control-center window not found".to_string())?;
@@ -793,12 +1042,8 @@ fn toggle_control_center(app: AppHandle) -> Result<bool, String> {
         return Ok(false);
     }
 
-    if let Ok(mut guard) = cc_last_blur_hide().lock() {
-        if let Some(hidden_at) = guard.take() {
-            if hidden_at.elapsed() < Duration::from_millis(220) {
-                return Ok(false);
-            }
-        }
+    if was_recently_blur_hidden(&CC_LAST_BLUR_HIDE) {
+        return Ok(false);
     }
 
     position_control_center_window(&window)
@@ -1070,31 +1315,19 @@ pub fn run() {
             }
             if let Some(cc_window) = app.get_webview_window("control-center") {
                 let _ = position_control_center_window(&cc_window);
-                let cc_clone = cc_window.clone();
-                cc_window.on_window_event(move |event| {
-                    if let WindowEvent::Focused(false) = event {
-                        if cc_clone.is_visible().unwrap_or(false) {
-                            if let Ok(mut guard) = cc_last_blur_hide().lock() {
-                                *guard = Some(Instant::now());
-                            }
-                            let _ = cc_clone.hide();
-                        }
-                    }
-                });
+                attach_blur_auto_hide(&cc_window, &CC_LAST_BLUR_HIDE);
             }
             if let Some(spot_window) = app.get_webview_window("spotlight") {
                 let _ = position_centered_modal(&spot_window, 640.0, 460.0, Some(0.18));
-                let spot_clone = spot_window.clone();
-                spot_window.on_window_event(move |event| {
-                    if let WindowEvent::Focused(false) = event {
-                        if spot_clone.is_visible().unwrap_or(false) {
-                            if let Ok(mut guard) = spotlight_last_blur_hide().lock() {
-                                *guard = Some(Instant::now());
-                            }
-                            let _ = spot_clone.hide();
-                        }
-                    }
-                });
+                attach_blur_auto_hide(&spot_window, &SPOTLIGHT_LAST_BLUR_HIDE);
+            }
+            if let Some(nd_window) = app.get_webview_window("notification-drawer") {
+                let _ = position_notification_drawer_window(&nd_window);
+                attach_blur_auto_hide(&nd_window, &NOTIFICATION_DRAWER_LAST_BLUR_HIDE);
+            }
+            if let Some(mc_window) = app.get_webview_window("mission-control") {
+                let _ = position_mission_control_window(&mc_window);
+                attach_blur_auto_hide(&mc_window, &MISSION_CONTROL_LAST_BLUR_HIDE);
             }
 
             setup_tray(app)?;
@@ -1118,6 +1351,12 @@ pub fn run() {
             hide_control_center,
             toggle_spotlight,
             hide_spotlight,
+            toggle_notification_drawer,
+            hide_notification_drawer,
+            open_mission_control,
+            hide_mission_control,
+            open_quicklook,
+            hide_quicklook,
             toggle_widgets,
             toggle_dock,
             open_app_library,
@@ -1132,6 +1371,9 @@ pub fn run() {
             win32::get_running_apps,
             win32::get_running_apps_detailed,
             win32::get_minimized_windows,
+            win32::get_all_window_previews,
+            win32::close_window_by_hwnd,
+            win32::get_bluetooth_battery_devices,
             win32::focus_window_by_hwnd,
             win32::focus_or_launch_app,
             win32::maximize_active_window,
@@ -1161,6 +1403,13 @@ pub fn run() {
             controls::open_settings_page,
             media::get_media_info,
             media::media_control,
+            media::seek_media,
+            media::get_audio_outputs,
+            notifications::get_notifications,
+            notifications::push_notification,
+            notifications::clear_notification,
+            notifications::clear_all_notifications,
+            quicklook::inspect_file_for_quicklook,
             screenshot::start_screenshot_overlay,
             screenshot::cancel_screenshot_overlay,
             screenshot::hide_screenshot_preview,

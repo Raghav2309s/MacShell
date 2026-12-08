@@ -7,16 +7,14 @@ import {
   ArrowDown,
   Battery,
   BatteryCharging,
-  Camera,
   Command,
   Cpu,
   MemoryStick,
   PlugZap,
   Search,
   SlidersHorizontal,
-  Sparkles,
-  X,
 } from "lucide-react";
+import DynamicIsland from "./DynamicIsland";
 import {
   DEFAULT_PREFERENCES,
   type MacShellPreferences,
@@ -85,6 +83,7 @@ export function MenuBar() {
   const [islandNotice, setIslandNotice] = useState<string | null>(null);
   const [islandIcon, setIslandIcon] = useState<"sparkle" | "camera">("sparkle");
   const [isAutoHidden, setIsAutoHidden] = useState(false);
+  const [unreadNotifs, setUnreadNotifs] = useState(0);
   const noticeTimerRef = useRef<number | null>(null);
   const fetchedIconPathsRef = useRef<Set<string>>(new Set());
 
@@ -220,6 +219,13 @@ export function MenuBar() {
   }, [refreshMetrics]);
 
   useEffect(() => {
+    const syncNotifCount = () => {
+      void invoke<Array<{ id: string }>>("get_notifications")
+        .then((items) => setUnreadNotifs(items.length))
+        .catch(() => {});
+    };
+    syncNotifCount();
+
     const unlistenPinned = listen<Array<{ name: string }>>(
       "pinned-apps-updated",
       (event) => {
@@ -229,6 +235,8 @@ export function MenuBar() {
         );
       },
     );
+
+    const unlistenNotifs = listen("notifications-updated", syncNotifCount);
 
     const unlistenScreenshot = listen<ScreenshotCapturedPayload>(
       "screenshot-captured",
@@ -244,6 +252,7 @@ export function MenuBar() {
 
     return () => {
       void unlistenPinned.then((unlisten) => unlisten());
+      void unlistenNotifs.then((unlisten) => unlisten());
       void unlistenScreenshot.then((unlisten) => unlisten());
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
@@ -251,13 +260,13 @@ export function MenuBar() {
     };
   }, [showIslandActivity]);
 
-  // Dynamically expand menubar window to 260px when any dropdown menu is open, restoring to 34px on close.
+  // Dynamically expand menubar window when any dropdown or 6-tab Dynamic Island is open, restoring to 34px on close.
   useEffect(() => {
     let targetHeight = MENUBAR_BASE_HEIGHT;
     if (openMenu !== null) {
       targetHeight = MENUBAR_DROPDOWN_HEIGHT;
     } else if (islandExpanded) {
-      targetHeight = 148;
+      targetHeight = 200;
     }
 
     void invoke("set_menubar_overlay_open", {
@@ -299,6 +308,14 @@ export function MenuBar() {
     setIslandExpanded(false);
     void invoke("toggle_control_center").catch((err) => {
       console.error("Failed to toggle Control Center:", err);
+    });
+  };
+
+  const handleToggleNotificationDrawer = () => {
+    setOpenMenu(null);
+    setIslandExpanded(false);
+    void invoke("toggle_notification_drawer").catch((err) => {
+      console.error("Failed to toggle Notification Center:", err);
     });
   };
 
@@ -451,6 +468,26 @@ export function MenuBar() {
       {
         label: "Control Center",
         action: handleToggleControlCenter,
+      },
+      {
+        label: "Notification Center",
+        action: handleToggleNotificationDrawer,
+      },
+      {
+        label: "Mission Control",
+        shortcut: "Ctrl+Up",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("open_mission_control", { mode: "expose" });
+        },
+      },
+      {
+        label: "App Switcher",
+        shortcut: "Alt+~",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("open_mission_control", { mode: "switcher" });
+        },
       },
       {
         label: "Show/Hide Dock",
@@ -724,101 +761,32 @@ export function MenuBar() {
             <SlidersHorizontal className="h-3.5 w-3.5" />
           </button>
 
-          <span className="whitespace-nowrap pl-0.5 font-medium tabular-nums">
-            {clock}
-          </span>
+          <button
+            type="button"
+            aria-label="Notification Center"
+            title="Notification Center & Today Widgets"
+            onClick={handleToggleNotificationDrawer}
+            className="relative flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-1.5 py-0.5 font-medium tabular-nums transition-colors hover:bg-white/15 focus:outline-none"
+          >
+            <span>{clock}</span>
+            {unreadNotifs > 0 && (
+              <span className="h-1.5 w-1.5 rounded-full bg-[#007AFF]" />
+            )}
+          </button>
         </div>
       </header>
 
-      {/* Centered Black Dynamic Island Pill */}
+      {/* Centered 6-Tab Black Dynamic Island Notch */}
       {islandEnabled && (
-        <div
-          onMouseDown={(e) => e.stopPropagation()}
-          className="pointer-events-none absolute left-1/2 top-[3px] z-30 -translate-x-1/2"
-        >
-          <motion.div
-            layout
-            onClick={() => {
-              setOpenMenu(null);
-              setIslandExpanded((prev) => !prev);
-            }}
-            transition={{ type: "spring", stiffness: 360, damping: 28 }}
-            className={`pointer-events-auto cursor-pointer overflow-hidden border border-white/15 bg-black text-white shadow-[0_6px_24px_rgba(0,0,0,0.55)] ${
-              islandExpanded
-                ? "w-[340px] rounded-3xl px-4 py-3"
-                : "flex h-[27px] min-w-[164px] max-w-[240px] items-center justify-center gap-2 rounded-full px-3.5"
-            }`}
-          >
-            {!islandExpanded ? (
-              <div className="flex items-center gap-2 truncate text-[11px] font-medium">
-                <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
-                <span className="truncate text-white/90">
-                  {islandNotice ?? metrics.active_app_name}
-                </span>
-              </div>
-            ) : (
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                transition={{ duration: 0.15 }}
-                className="flex flex-col gap-2.5"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/10 text-emerald-400">
-                      {islandIcon === "camera" ? (
-                        <Camera className="h-3.5 w-3.5 text-sky-400" />
-                      ) : (
-                        <Sparkles className="h-3.5 w-3.5" />
-                      )}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="truncate text-xs font-semibold text-white">
-                        {islandNotice ?? metrics.active_app_name}
-                      </div>
-                      <div className="truncate text-[11px] text-white/60">
-                        {metrics.active_window_title || "Live Activity & Telemetry"}
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    aria-label="Close Dynamic Island"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setIslandExpanded(false);
-                      setIslandNotice(null);
-                    }}
-                    className="cursor-pointer rounded-full p-1 text-white/60 hover:bg-white/10 hover:text-white"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-3 gap-2 rounded-2xl bg-white/5 p-2 text-[11px]">
-                  <div className="flex flex-col items-center">
-                    <span className="text-white/50">CPU</span>
-                    <span className="font-semibold text-emerald-300 tabular-nums">
-                      {Math.round(metrics.cpu_percent)}%
-                    </span>
-                  </div>
-                  <div className="flex flex-col items-center">
-                    <span className="text-white/50">RAM</span>
-                    <span className="font-semibold text-violet-300 tabular-nums">
-                      {Math.round(metrics.ram_percent)}%
-                    </span>
-                  </div>
-                  <div className="flex flex-col items-center">
-                    <span className="text-white/50">Network</span>
-                    <span className="font-semibold text-sky-300 tabular-nums">
-                      {metrics.net_rx_kbps.toFixed(1)} KB/s
-                    </span>
-                  </div>
-                </div>
-              </motion.div>
-            )}
-          </motion.div>
-        </div>
+        <DynamicIsland
+          expanded={islandExpanded}
+          onExpandedChange={setIslandExpanded}
+          notice={islandNotice}
+          noticeIcon={islandIcon}
+          onClearNotice={() => setIslandNotice(null)}
+          activeAppName={metrics.active_app_name}
+          onWillExpand={() => setOpenMenu(null)}
+        />
       )}
     </motion.div>
   );

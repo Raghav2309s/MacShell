@@ -12,7 +12,10 @@
     "genie-overlay",
     "app-library",
     "settings",
-    "spotlight"
+    "spotlight",
+    "notification-drawer",
+    "mission-control",
+    "quicklook"
   ],
   "permissions": [
     "core:default",

@@ -5,6 +5,9 @@ import ControlCenter from "./components/ControlCenter";
 import Dock from "./components/Dock";
 import GenieOverlay from "./components/GenieOverlay";
 import MenuBar from "./components/MenuBar";
+import MissionControl from "./components/MissionControl";
+import NotificationDrawer from "./components/NotificationDrawer";
+import QuickLook from "./components/QuickLook";
 import ScreenshotOverlay from "./components/ScreenshotOverlay";
 import ScreenshotPreview from "./components/ScreenshotPreview";
 import Settings from "./components/Settings";
@@ -43,6 +46,12 @@ function App() {
         <Settings />
       ) : windowLabel === "spotlight" ? (
         <Spotlight />
+      ) : windowLabel === "notification-drawer" ? (
+        <NotificationDrawer />
+      ) : windowLabel === "mission-control" ? (
+        <MissionControl />
+      ) : windowLabel === "quicklook" ? (
+        <QuickLook />
       ) : (
         <Dock />
       )}

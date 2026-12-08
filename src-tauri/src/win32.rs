@@ -397,7 +397,7 @@ pub fn get_exe_icon(path: String) -> Result<String, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn get_window_process_exe(hwnd: HWND) -> Option<String> {
+fn get_window_process_full_path(hwnd: HWND) -> Option<String> {
     let mut pid: u32 = 0;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid == 0 {
@@ -424,7 +424,12 @@ fn get_window_process_exe(hwnd: HWND) -> Option<String> {
         return None;
     }
 
-    let full_path = String::from_utf16_lossy(&buffer[..len as usize]);
+    Some(String::from_utf16_lossy(&buffer[..len as usize]))
+}
+
+#[cfg(target_os = "windows")]
+fn get_window_process_exe(hwnd: HWND) -> Option<String> {
+    let full_path = get_window_process_full_path(hwnd)?;
     Path::new(&full_path)
         .file_name()
         .map(|name| name.to_string_lossy().to_lowercase())
@@ -1798,6 +1803,250 @@ pub async fn scan_installed_apps() -> Result<Vec<InstalledApp>, String> {
     #[cfg(not(target_os = "windows"))]
     {
         Ok(Vec::new())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowOverviewItem {
+    pub hwnd_id: isize,
+    pub exe_name: String,
+    pub app_name: String,
+    pub title: String,
+    pub is_minimized: bool,
+    pub is_focused: bool,
+    pub thumbnail_data_url: String,
+    pub icon_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BluetoothBatteryDevice {
+    pub name: String,
+    pub percent: u8,
+    pub kind: String,
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_window_full_path(hwnd: HWND) -> Option<String> {
+    let exe_name = get_window_process_exe(hwnd)?;
+    if exe_name != "applicationframehost.exe" {
+        return get_window_process_full_path(hwnd);
+    }
+    struct PathSearch {
+        host_pid: u32,
+        path: Option<String>,
+    }
+    unsafe extern "system" fn enum_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut child_pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut child_pid)) };
+        let search = unsafe { &mut *(lparam.0 as *mut PathSearch) };
+        if child_pid != 0 && child_pid != search.host_pid {
+            if let Some(p) = get_window_process_full_path(hwnd) {
+                search.path = Some(p);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    let mut host_pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut host_pid)) };
+    let mut search = PathSearch {
+        host_pid,
+        path: None,
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(hwnd),
+            Some(enum_child),
+            LPARAM(&mut search as *mut PathSearch as isize),
+        );
+    }
+    search.path.or_else(|| get_window_process_full_path(hwnd))
+}
+
+#[cfg(target_os = "windows")]
+fn friendly_app_label(exe_name: &str) -> String {
+    let stem = exe_name.strip_suffix(".exe").unwrap_or(exe_name);
+    let mut chars = stem.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().to_string() + chars.as_str(),
+        None => "App".to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn get_all_window_previews() -> Result<Vec<WindowOverviewItem>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let fg_hwnd = unsafe { GetForegroundWindow() }.0 as isize;
+            let apps = get_running_apps_detailed();
+            let mut items = Vec::with_capacity(apps.len().min(24));
+
+            for app in apps.into_iter().take(24) {
+                let hwnd = HWND(app.hwnd_id as *mut core::ffi::c_void);
+                let title = read_window_title(hwnd);
+                let icon_source = resolve_window_full_path(hwnd).unwrap_or_else(|| app.exe_name.clone());
+                let icon_data_url = get_exe_icon(icon_source)
+                    .or_else(|_| get_exe_icon(app.exe_name.clone()))
+                    .ok();
+
+                let cached_thumb = || {
+                    window_thumbnail_cache()
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.get(&app.hwnd_id).cloned())
+                        .or_else(|| {
+                            exe_thumbnail_cache()
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.get(&app.exe_name.to_lowercase()).cloned())
+                        })
+                        .unwrap_or_default()
+                };
+
+                let thumbnail_data_url = if app.is_minimized {
+                    cached_thumb()
+                } else if let Some((wx, wy, ww, wh)) = get_window_bounds(hwnd) {
+                    if ww >= 80 && wh >= 80 {
+                        let live = capture_scaled_window_thumbnail(hwnd, wx, wy, ww, wh, 320, 200)
+                            .unwrap_or_else(|_| cached_thumb());
+                        store_thumbnail_cache(hwnd, Some(&app.exe_name), &live);
+                        live
+                    } else {
+                        cached_thumb()
+                    }
+                } else {
+                    cached_thumb()
+                };
+
+                items.push(WindowOverviewItem {
+                    hwnd_id: app.hwnd_id,
+                    app_name: friendly_app_label(&app.exe_name),
+                    exe_name: app.exe_name,
+                    title: if title.trim().is_empty() {
+                        app.display_name
+                    } else {
+                        title
+                    },
+                    is_minimized: app.is_minimized,
+                    is_focused: app.hwnd_id == fg_hwnd,
+                    thumbnail_data_url,
+                    icon_data_url,
+                });
+            }
+
+            Ok(items)
+        })
+        .await
+        .map_err(|e| format!("Window overview scan failed: {e}"))?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub fn close_window_by_hwnd(hwnd_id: isize) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if hwnd_id == 0 {
+            return Ok(false);
+        }
+        let hwnd = HWND(hwnd_id as *mut core::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        Ok(true)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_id;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn get_bluetooth_battery_devices() -> Vec<BluetoothBatteryDevice> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$items = Get-PnpDevice -Class Bluetooth -Status OK | ForEach-Object {
+  $prop = $_ | Get-PnpDeviceProperty -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2'
+  if ($prop -and $null -ne $prop.Data) {
+    $pct = [int]$prop.Data
+    if ($pct -ge 0 -and $pct -le 100) {
+      [pscustomobject]@{ Name = $_.FriendlyName; Percent = $pct }
+    }
+  }
+}
+if ($items) { $items | ConvertTo-Json -Compress }
+"#;
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let Ok(output) = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            else {
+                return Vec::new();
+            };
+
+            if !output.status.success() {
+                return Vec::new();
+            }
+
+            let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if raw.is_empty() {
+                return Vec::new();
+            }
+
+            let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(_) => return Vec::new(),
+            };
+
+            let rows = match parsed {
+                serde_json::Value::Array(arr) => arr,
+                obj @ serde_json::Value::Object(_) => vec![obj],
+                _ => return Vec::new(),
+            };
+
+            rows.into_iter()
+                .filter_map(|row| {
+                    let name = row.get("Name")?.as_str()?.trim().to_string();
+                    let percent = row.get("Percent")?.as_u64()? as u8;
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let lower = name.to_lowercase();
+                    let kind = if lower.contains("mouse") {
+                        "mouse"
+                    } else if lower.contains("keyboard") || lower.contains("key") {
+                        "keyboard"
+                    } else {
+                        "audio"
+                    };
+                    Some(BluetoothBatteryDevice {
+                        name,
+                        percent: percent.min(100),
+                        kind: kind.to_string(),
+                    })
+                })
+                .take(4)
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
     }
 }
 

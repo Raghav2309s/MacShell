@@ -7,12 +7,15 @@ import {
   Camera,
   Check,
   Clipboard,
+  Eye,
   File,
   Folder,
+  Layers,
   LayoutGrid,
   Lock,
   Maximize2,
   Minimize2,
+  Monitor,
   Moon,
   Search,
   Settings,
@@ -177,6 +180,26 @@ export function Spotlight() {
         run: async () => {
           await invoke("hide_spotlight");
           await invoke("open_app_library");
+        },
+      },
+      {
+        id: "mission-control",
+        title: "Mission Control",
+        subtitle: "Exposé overview of all open windows (Ctrl+Up)",
+        icon: Monitor,
+        run: async () => {
+          await invoke("hide_spotlight");
+          await invoke("open_mission_control", { mode: "expose" });
+        },
+      },
+      {
+        id: "app-switcher",
+        title: "App Switcher",
+        subtitle: "Cycle open applications (Alt+~)",
+        icon: Layers,
+        run: async () => {
+          await invoke("hide_spotlight");
+          await invoke("open_mission_control", { mode: "switcher" });
         },
       },
       {
@@ -504,18 +527,25 @@ export function Spotlight() {
               </div>
             ) : (
               files.map((file, idx) => (
-                <button
+                <div
                   key={file.path}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   onMouseEnter={() => setSelectedIndex(idx)}
                   onClick={() => void executeSelected(idx)}
-                  className={`flex w-full cursor-pointer items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition-colors ${
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      void executeSelected(idx);
+                    }
+                  }}
+                  className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition-colors ${
                     idx === selectedIndex
                       ? "bg-[#007AFF] text-white"
                       : "text-white/90 hover:bg-white/10"
                   }`}
                 >
-                  <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
                     <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/10">
                       {file.isDir ? (
                         <Folder className="h-4 w-4 text-sky-300" />
@@ -530,8 +560,24 @@ export function Spotlight() {
                       </div>
                     </div>
                   </div>
-                  <span className="text-[10px] opacity-70">Open</span>
-                </button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {!file.isDir && (
+                      <button
+                        type="button"
+                        title="Quick Look Preview"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void invoke("open_quicklook", { path: file.path });
+                        }}
+                        className="flex cursor-pointer items-center gap-1 rounded-lg bg-white/15 px-2 py-1 text-[10px] font-medium hover:bg-white/25"
+                      >
+                        <Eye className="h-3 w-3" />
+                        <span>Quick Look</span>
+                      </button>
+                    )}
+                    <span className="text-[10px] opacity-70">Open</span>
+                  </div>
+                </div>
               ))
             ))}
 

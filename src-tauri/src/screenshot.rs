@@ -255,6 +255,7 @@ pub fn capture_screen_region(
         fs::write(&save_path, &png_bytes)
             .map_err(|e| format!("Failed to save screenshot to {}: {e}", save_path.display()))?;
 
+        let saved_name = file_name.clone();
         let b64 = BASE64_STANDARD.encode(&png_bytes);
         let preview_data_url = format!("data:image/png;base64,{b64}");
         let result = ScreenshotResult {
@@ -266,6 +267,13 @@ pub fn capture_screen_region(
         };
 
         let _ = app.emit("screenshot-captured", &result);
+        crate::notifications::record_notification(
+            Some(&app),
+            "Screenshot",
+            "Screenshot Saved",
+            &format!("{saved_name} ({phys_w}×{phys_h})"),
+            "camera",
+        );
 
         if let Some(preview_win) = app.get_webview_window("screenshot-preview") {
             if let Ok(Some(m)) = preview_win

@@ -18,6 +18,7 @@ import {
   Folder,
   FolderOpen,
   Globe,
+  Layers,
   LayoutGrid,
   Palette,
   Plus,
@@ -922,7 +923,7 @@ export function Dock() {
           darkMode ? "liquid-glass-dark" : "liquid-glass-light"
         }`}
       >
-        {/* ZONE 1 (Left): Launchpad + Pinned + Running Apps */}
+        {/* ZONE 1 (Left): Launchpad + Mission Control + Pinned + Running Apps */}
         <DockActionButton
           label="Launchpad"
           ariaLabel="Open App Library Launchpad"
@@ -932,6 +933,17 @@ export function Dock() {
           magnificationEnabled={prefs.dockMagnification}
           onClick={() => void invoke("open_app_library")}
           buttonClassName="bg-gradient-to-br from-sky-400 via-[#007AFF] to-indigo-600 text-white ring-1 ring-white/25 hover:ring-white/45"
+        />
+
+        <DockActionButton
+          label="Mission Control"
+          ariaLabel="Open Mission Control"
+          icon={Layers}
+          mouseX={mouseX}
+          baseSize={prefs.dockIconSize}
+          magnificationEnabled={prefs.dockMagnification}
+          onClick={() => void invoke("open_mission_control", { mode: "expose" })}
+          buttonClassName="bg-gradient-to-br from-slate-600 via-slate-700 to-slate-900 text-white ring-1 ring-white/20 hover:ring-white/45"
         />
 
         {leftZoneApps.map(({ app, isPinned }) => {

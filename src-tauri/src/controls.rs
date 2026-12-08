@@ -438,6 +438,7 @@ pub fn open_settings_page(uri: String) -> Result<(), String> {
             | "ms-settings:network-wifi"
             | "ms-settings:quiethours"
             | "ms-settings:notifications"
+            | "ms-settings:sound"
     );
     if !allowed {
         return Err(format!("Unsupported settings URI: '{trimmed}'"));
