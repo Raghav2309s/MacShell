@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(target_os = "windows")]
 use windows::core::PCWSTR;
@@ -22,25 +23,144 @@ use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 #[cfg(target_os = "windows")]
 pub const APPBAR_CALLBACK_MSG: u32 = WM_APP + 101;
+pub const PREFERENCES_UPDATED_EVENT: &str = "preferences-updated";
 
 fn default_true() -> bool {
     true
 }
 
+fn default_dock_icon_size() -> u32 {
+    42
+}
+
+fn default_dock_glass_opacity() -> u8 {
+    15
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Preferences {
+pub struct WidgetPosition {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetEnabledMap {
+    #[serde(default = "default_true")]
+    pub calendar: bool,
+    #[serde(default = "default_true")]
+    pub clock: bool,
+    #[serde(default = "default_true")]
+    pub timer: bool,
+    #[serde(default = "default_true")]
+    pub media: bool,
+}
+
+impl Default for WidgetEnabledMap {
+    fn default() -> Self {
+        Self {
+            calendar: true,
+            clock: true,
+            timer: true,
+            media: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuBarToolItem {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+pub fn default_menubar_items() -> Vec<MenuBarToolItem> {
+    vec![
+        MenuBarToolItem {
+            id: "island".into(),
+            label: "Dynamic Island".into(),
+            kind: "metric".into(),
+            path: None,
+            enabled: true,
+        },
+        MenuBarToolItem {
+            id: "network".into(),
+            label: "Network Speed".into(),
+            kind: "metric".into(),
+            path: None,
+            enabled: true,
+        },
+        MenuBarToolItem {
+            id: "cpu".into(),
+            label: "CPU %".into(),
+            kind: "metric".into(),
+            path: None,
+            enabled: true,
+        },
+        MenuBarToolItem {
+            id: "ram".into(),
+            label: "RAM %".into(),
+            kind: "metric".into(),
+            path: None,
+            enabled: true,
+        },
+        MenuBarToolItem {
+            id: "battery".into(),
+            label: "Battery".into(),
+            kind: "metric".into(),
+            path: None,
+            enabled: true,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacShellPreferences {
     #[serde(default = "default_true")]
     pub reserve_menubar_space: bool,
     #[serde(default = "default_true")]
+    pub auto_hide_menubar: bool,
+    #[serde(default = "default_true")]
     pub smart_auto_hide_dock: bool,
+
+    #[serde(default = "default_dock_icon_size")]
+    pub dock_icon_size: u32,
+    #[serde(default = "default_true")]
+    pub dock_magnification: bool,
+    #[serde(default = "default_dock_glass_opacity")]
+    pub dock_glass_opacity: u8,
+
+    #[serde(default = "default_menubar_items")]
+    pub menubar_items: Vec<MenuBarToolItem>,
+
+    #[serde(default)]
+    pub widgets_enabled: WidgetEnabledMap,
+    #[serde(default)]
+    pub widgets_edit_mode: bool,
+    #[serde(default)]
+    pub widget_positions: HashMap<String, WidgetPosition>,
 }
 
-impl Default for Preferences {
+impl Default for MacShellPreferences {
     fn default() -> Self {
         Self {
             reserve_menubar_space: true,
+            auto_hide_menubar: true,
             smart_auto_hide_dock: true,
+            dock_icon_size: 42,
+            dock_magnification: true,
+            dock_glass_opacity: 15,
+            menubar_items: default_menubar_items(),
+            widgets_enabled: WidgetEnabledMap::default(),
+            widgets_edit_mode: false,
+            widget_positions: HashMap::new(),
         }
     }
 }
@@ -171,26 +291,46 @@ pub fn set_start_with_windows(enabled: bool) -> Result<bool, String> {
 }
 
 fn preferences_file(app: &AppHandle) -> Option<PathBuf> {
-    let dir = app.path().app_config_dir().ok()?;
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(|base| PathBuf::from(base).join("MacShell"))
+        .or_else(|| app.path().app_config_dir().ok())?;
+
     if !dir.exists() {
         let _ = fs::create_dir_all(&dir);
     }
-    Some(dir.join("preferences.json"))
+
+    let target = dir.join("preferences.json");
+    if !target.exists() {
+        // Migrate legacy Phase A preferences file if present
+        if let Ok(legacy_dir) = app.path().app_config_dir() {
+            let legacy_file = legacy_dir.join("preferences.json");
+            if legacy_file.is_file() && legacy_file != target {
+                let _ = fs::copy(&legacy_file, &target);
+            }
+        }
+    }
+    Some(target)
 }
 
-pub fn load_preferences(app: &AppHandle) -> Preferences {
+pub fn load_preferences(app: &AppHandle) -> MacShellPreferences {
     let Some(path) = preferences_file(app) else {
-        return Preferences::default();
+        return MacShellPreferences::default();
     };
     let Ok(raw) = fs::read_to_string(&path) else {
-        let defaults = Preferences::default();
+        let defaults = MacShellPreferences::default();
         save_preferences(app, &defaults);
         return defaults;
     };
-    serde_json::from_str::<Preferences>(&raw).unwrap_or_default()
+    let mut prefs = serde_json::from_str::<MacShellPreferences>(&raw).unwrap_or_default();
+    if prefs.menubar_items.is_empty() {
+        prefs.menubar_items = default_menubar_items();
+    }
+    prefs.dock_icon_size = prefs.dock_icon_size.clamp(32, 64);
+    prefs.dock_glass_opacity = prefs.dock_glass_opacity.clamp(5, 80);
+    prefs
 }
 
-pub fn save_preferences(app: &AppHandle, prefs: &Preferences) {
+pub fn save_preferences(app: &AppHandle, prefs: &MacShellPreferences) {
     let Some(path) = preferences_file(app) else {
         return;
     };
@@ -199,18 +339,11 @@ pub fn save_preferences(app: &AppHandle, prefs: &Preferences) {
     }
 }
 
-pub fn load_reserve_menubar_pref(app: &AppHandle) -> bool {
-    load_preferences(app).reserve_menubar_space
-}
-
-pub fn load_smart_auto_hide_pref(app: &AppHandle) -> bool {
-    load_preferences(app).smart_auto_hide_dock
-}
-
 pub fn set_smart_auto_hide_pref(app: &AppHandle, enabled: bool) -> bool {
     let mut prefs = load_preferences(app);
     prefs.smart_auto_hide_dock = enabled;
     save_preferences(app, &prefs);
+    let _ = app.emit(PREFERENCES_UPDATED_EVENT, &prefs);
     enabled
 }
 
@@ -219,10 +352,6 @@ pub fn is_updating_appbar() -> bool {
 }
 
 pub fn set_appbar_reservation(app: &AppHandle, enabled: bool) -> bool {
-    let mut prefs = load_preferences(app);
-    prefs.reserve_menubar_space = enabled;
-    save_preferences(app, &prefs);
-
     #[cfg(target_os = "windows")]
     {
         if enabled {
@@ -280,6 +409,7 @@ pub fn set_appbar_reservation(app: &AppHandle, enabled: bool) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = app;
         enabled
     }
 }
@@ -299,4 +429,19 @@ pub fn cleanup_appbar() {
             }
         }
     }
+}
+
+#[tauri::command]
+pub fn get_preferences(app: AppHandle) -> MacShellPreferences {
+    load_preferences(&app)
+}
+
+#[tauri::command]
+pub fn get_start_with_windows() -> bool {
+    is_start_with_windows_enabled()
+}
+
+#[tauri::command]
+pub fn toggle_start_with_windows(enabled: bool) -> Result<bool, String> {
+    set_start_with_windows(enabled)
 }

@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  AppWindow,
   ArrowDown,
   Battery,
   BatteryCharging,
@@ -15,6 +16,11 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import {
+  DEFAULT_PREFERENCES,
+  type MacShellPreferences,
+  type MenuBarToolItem,
+} from "../types/preferences";
 
 export interface SystemMetrics {
   cpu_percent: number;
@@ -68,13 +74,17 @@ function formatMenuClock(date: Date): string {
 }
 
 export function MenuBar() {
+  const [prefs, setPrefs] = useState<MacShellPreferences>(DEFAULT_PREFERENCES);
+  const [customIcons, setCustomIcons] = useState<Record<string, string>>({});
   const [metrics, setMetrics] = useState<SystemMetrics>(INITIAL_METRICS);
   const [clock, setClock] = useState<string>(() => formatMenuClock(new Date()));
   const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
   const [islandExpanded, setIslandExpanded] = useState(false);
   const [islandNotice, setIslandNotice] = useState<string | null>(null);
   const [islandIcon, setIslandIcon] = useState<"sparkle" | "camera">("sparkle");
+  const [isAutoHidden, setIsAutoHidden] = useState(false);
   const noticeTimerRef = useRef<number | null>(null);
+  const fetchedIconPathsRef = useRef<Set<string>>(new Set());
 
   const showIslandActivity = useCallback(
     (message: string, autoCollapseMs = 3500, icon: "sparkle" | "camera" = "sparkle") => {
@@ -102,6 +112,83 @@ export function MenuBar() {
       console.error("Failed to fetch system metrics:", error);
     }
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<MacShellPreferences>("get_preferences")
+      .then((loaded) => {
+        if (!cancelled) setPrefs(loaded);
+      })
+      .catch(() => {});
+
+    const unlistenPrefs = listen<MacShellPreferences>(
+      "preferences-updated",
+      (event) => {
+        if (!cancelled) setPrefs(event.payload);
+      },
+    );
+
+    const unlistenAutoHide = listen<boolean>(
+      "menubar-autohide-changed",
+      (event) => {
+        if (!cancelled) {
+          setIsAutoHidden(event.payload);
+          if (event.payload) {
+            setOpenMenu(null);
+            setIslandExpanded(false);
+          }
+        }
+      },
+    );
+
+    return () => {
+      cancelled = true;
+      void unlistenPrefs.then((u) => u());
+      void unlistenAutoHide.then((u) => u());
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const customAppItems = prefs.menubarItems.filter(
+      (item) =>
+        item.kind === "app" &&
+        item.path &&
+        !fetchedIconPathsRef.current.has(item.path),
+    );
+    if (customAppItems.length === 0) return;
+
+    for (const item of customAppItems) {
+      if (item.path) fetchedIconPathsRef.current.add(item.path);
+    }
+
+    void Promise.all(
+      customAppItems.map(async (item) => {
+        if (!item.path) return null;
+        try {
+          const dataUrl = await invoke<string>("get_exe_icon", {
+            path: item.path,
+          });
+          return [item.path, dataUrl] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((results) => {
+      if (cancelled) return;
+      const next: Record<string, string> = {};
+      for (const res of results) {
+        if (res) next[res[0]] = res[1];
+      }
+      if (Object.keys(next).length > 0) {
+        setCustomIcons((prev) => ({ ...prev, ...next }));
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [prefs.menubarItems]);
 
   useEffect(() => {
     void refreshMetrics();
@@ -160,6 +247,10 @@ export function MenuBar() {
       targetHeight = 148;
     }
 
+    void invoke("set_menubar_overlay_open", {
+      open: openMenu !== null || islandExpanded,
+    }).catch(() => {});
+
     void invoke("set_menubar_height", { height: targetHeight }).catch((err) => {
       console.error("Failed to resize menubar height:", err);
     });
@@ -204,7 +295,22 @@ export function MenuBar() {
         label: "About MacShell",
         action: () => {
           setOpenMenu(null);
-          showIslandActivity("MacShell • Windows Desktop Shell", 3500);
+          showIslandActivity("MacShell v1.1 • Windows Desktop Shell", 3500);
+        },
+      },
+      {
+        label: "Settings...",
+        shortcut: "Prefs",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("open_settings_window");
+        },
+      },
+      {
+        label: "App Library...",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("open_app_library");
         },
       },
       {
@@ -219,14 +325,6 @@ export function MenuBar() {
         action: () => {
           setOpenMenu(null);
           void invoke("toggle_dock");
-        },
-      },
-      {
-        label: "Take Screenshot",
-        shortcut: "Region",
-        action: () => {
-          setOpenMenu(null);
-          void invoke("start_screenshot_overlay");
         },
       },
       {
@@ -326,7 +424,7 @@ export function MenuBar() {
         label: "About MacShell",
         action: () => {
           setOpenMenu(null);
-          showIslandActivity("MacShell • Windows Desktop Shell", 3500);
+          showIslandActivity("MacShell v1.1 • Windows Desktop Shell", 3500);
         },
       },
     ],
@@ -334,6 +432,11 @@ export function MenuBar() {
 
   const menuKeys: MenuKey[] = ["File", "Edit", "View", "Window", "Help"];
   const hasOverlays = openMenu !== null || islandExpanded;
+  const islandEnabled =
+    prefs.menubarItems.find((item) => item.id === "island")?.enabled ?? true;
+  const rightBarItems = prefs.menubarItems.filter(
+    (item) => item.enabled && item.id !== "island",
+  );
 
   const renderDropdown = (menuKey: MenuKey) => (
     <AnimatePresence>
@@ -364,8 +467,115 @@ export function MenuBar() {
     </AnimatePresence>
   );
 
+  const renderRightToolItem = (item: MenuBarToolItem) => {
+    if (item.kind === "app" && item.path) {
+      const iconUrl = customIcons[item.path];
+      return (
+        <button
+          key={item.id}
+          type="button"
+          title={`Launch ${item.label}`}
+          onClick={() => launchTarget(item.path!)}
+          className="flex cursor-pointer items-center gap-1 rounded-full border border-white/15 bg-white/10 px-2 py-0.5 text-[11px] font-medium text-white/90 transition-colors hover:bg-white/20 hover:text-white"
+        >
+          {iconUrl ? (
+            <img
+              src={iconUrl}
+              alt={item.label}
+              draggable={false}
+              className="h-3 w-3 object-contain"
+            />
+          ) : (
+            <AppWindow className="h-3 w-3 text-[#007AFF]" />
+          )}
+          <span className="max-w-[90px] truncate">{item.label}</span>
+        </button>
+      );
+    }
+
+    switch (item.id) {
+      case "network":
+        return (
+          <div
+            key={item.id}
+            title="Network Download Speed"
+            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white/85"
+          >
+            <ArrowDown className="h-3 w-3 text-sky-400" />
+            <span className="tabular-nums">
+              {metrics.net_rx_kbps.toFixed(1)} KB/s
+            </span>
+          </div>
+        );
+      case "cpu":
+        return (
+          <div
+            key={item.id}
+            title="CPU Usage"
+            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white/85"
+          >
+            <Cpu className="h-3 w-3 text-emerald-400" />
+            <span className="tabular-nums">
+              CPU {Math.round(metrics.cpu_percent)}%
+            </span>
+          </div>
+        );
+      case "ram":
+        return (
+          <div
+            key={item.id}
+            title="Memory Usage"
+            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white/85"
+          >
+            <MemoryStick className="h-3 w-3 text-violet-400" />
+            <span className="tabular-nums">
+              RAM {Math.round(metrics.ram_percent)}%
+            </span>
+          </div>
+        );
+      case "battery":
+        return (
+          <div
+            key={item.id}
+            title={
+              metrics.battery_percent !== null
+                ? metrics.is_charging
+                  ? "Battery Charging"
+                  : "On Battery"
+                : "AC Power"
+            }
+            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white/90"
+          >
+            {metrics.battery_percent !== null ? (
+              <>
+                {metrics.is_charging ? (
+                  <BatteryCharging className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Battery className="h-3.5 w-3.5 text-white/85" />
+                )}
+                <span className="tabular-nums">{metrics.battery_percent}%</span>
+              </>
+            ) : (
+              <>
+                <PlugZap className="h-3.5 w-3.5 text-emerald-400" />
+                <span>AC</span>
+              </>
+            )}
+          </div>
+        );
+      default:
+        return null;
+    }
+  };
+
   return (
-    <div
+    <motion.div
+      initial={false}
+      animate={{
+        y: isAutoHidden ? -40 : 0,
+        opacity: isAutoHidden ? 0 : 1,
+      }}
+      transition={{ type: "spring", stiffness: 420, damping: 34 }}
       className="relative h-full w-full select-none"
       onMouseDown={() => {
         if (hasOverlays) {
@@ -445,64 +655,9 @@ export function MenuBar() {
           </nav>
         </div>
 
-        {/* Right: Live Telemetry + Control Center + Clock */}
-        <div className="flex items-center gap-2.5 text-[11px] font-medium text-white/90">
-          <div
-            title="Network Download Speed"
-            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white/85"
-          >
-            <ArrowDown className="h-3 w-3 text-sky-400" />
-            <span className="tabular-nums">
-              {metrics.net_rx_kbps.toFixed(1)} KB/s
-            </span>
-          </div>
-
-          <div
-            title="CPU Usage"
-            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white/85"
-          >
-            <Cpu className="h-3 w-3 text-emerald-400" />
-            <span className="tabular-nums">
-              CPU {Math.round(metrics.cpu_percent)}%
-            </span>
-          </div>
-
-          <div
-            title="Memory Usage"
-            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white/85"
-          >
-            <MemoryStick className="h-3 w-3 text-violet-400" />
-            <span className="tabular-nums">
-              RAM {Math.round(metrics.ram_percent)}%
-            </span>
-          </div>
-
-          <div
-            title={
-              metrics.battery_percent !== null
-                ? metrics.is_charging
-                  ? "Battery Charging"
-                  : "On Battery"
-                : "AC Power"
-            }
-            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-white/90"
-          >
-            {metrics.battery_percent !== null ? (
-              <>
-                {metrics.is_charging ? (
-                  <BatteryCharging className="h-3.5 w-3.5 text-emerald-400" />
-                ) : (
-                  <Battery className="h-3.5 w-3.5 text-white/85" />
-                )}
-                <span className="tabular-nums">{metrics.battery_percent}%</span>
-              </>
-            ) : (
-              <>
-                <PlugZap className="h-3.5 w-3.5 text-emerald-400" />
-                <span>AC</span>
-              </>
-            )}
-          </div>
+        {/* Right: Customizable Telemetry + Custom Quick-Launch Pills + Control Center + Clock */}
+        <div className="flex items-center gap-2 text-[11px] font-medium text-white/90">
+          {rightBarItems.map(renderRightToolItem)}
 
           <button
             type="button"
@@ -520,94 +675,96 @@ export function MenuBar() {
       </header>
 
       {/* Centered Black Dynamic Island Pill */}
-      <div
-        onMouseDown={(e) => e.stopPropagation()}
-        className="pointer-events-none absolute left-1/2 top-[3px] z-30 -translate-x-1/2"
-      >
-        <motion.div
-          layout
-          onClick={() => {
-            setOpenMenu(null);
-            setIslandExpanded((prev) => !prev);
-          }}
-          transition={{ type: "spring", stiffness: 360, damping: 28 }}
-          className={`pointer-events-auto cursor-pointer overflow-hidden border border-white/15 bg-black text-white shadow-[0_6px_24px_rgba(0,0,0,0.55)] ${
-            islandExpanded
-              ? "w-[340px] rounded-3xl px-4 py-3"
-              : "flex h-[27px] min-w-[164px] max-w-[240px] items-center justify-center gap-2 rounded-full px-3.5"
-          }`}
+      {islandEnabled && (
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          className="pointer-events-none absolute left-1/2 top-[3px] z-30 -translate-x-1/2"
         >
-          {!islandExpanded ? (
-            <div className="flex items-center gap-2 truncate text-[11px] font-medium">
-              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
-              <span className="truncate text-white/90">
-                {islandNotice ?? metrics.active_app_name}
-              </span>
-            </div>
-          ) : (
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={{ duration: 0.15 }}
-              className="flex flex-col gap-2.5"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/10 text-emerald-400">
-                    {islandIcon === "camera" ? (
-                      <Camera className="h-3.5 w-3.5 text-sky-400" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5" />
-                    )}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="truncate text-xs font-semibold text-white">
-                      {islandNotice ?? metrics.active_app_name}
-                    </div>
-                    <div className="truncate text-[11px] text-white/60">
-                      {metrics.active_window_title || "Live Activity & Telemetry"}
-                    </div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  aria-label="Close Dynamic Island"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setIslandExpanded(false);
-                    setIslandNotice(null);
-                  }}
-                  className="cursor-pointer rounded-full p-1 text-white/60 hover:bg-white/10 hover:text-white"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+          <motion.div
+            layout
+            onClick={() => {
+              setOpenMenu(null);
+              setIslandExpanded((prev) => !prev);
+            }}
+            transition={{ type: "spring", stiffness: 360, damping: 28 }}
+            className={`pointer-events-auto cursor-pointer overflow-hidden border border-white/15 bg-black text-white shadow-[0_6px_24px_rgba(0,0,0,0.55)] ${
+              islandExpanded
+                ? "w-[340px] rounded-3xl px-4 py-3"
+                : "flex h-[27px] min-w-[164px] max-w-[240px] items-center justify-center gap-2 rounded-full px-3.5"
+            }`}
+          >
+            {!islandExpanded ? (
+              <div className="flex items-center gap-2 truncate text-[11px] font-medium">
+                <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
+                <span className="truncate text-white/90">
+                  {islandNotice ?? metrics.active_app_name}
+                </span>
               </div>
+            ) : (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                transition={{ duration: 0.15 }}
+                className="flex flex-col gap-2.5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/10 text-emerald-400">
+                      {islandIcon === "camera" ? (
+                        <Camera className="h-3.5 w-3.5 text-sky-400" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold text-white">
+                        {islandNotice ?? metrics.active_app_name}
+                      </div>
+                      <div className="truncate text-[11px] text-white/60">
+                        {metrics.active_window_title || "Live Activity & Telemetry"}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Close Dynamic Island"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setIslandExpanded(false);
+                      setIslandNotice(null);
+                    }}
+                    className="cursor-pointer rounded-full p-1 text-white/60 hover:bg-white/10 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
 
-              <div className="grid grid-cols-3 gap-2 rounded-2xl bg-white/5 p-2 text-[11px]">
-                <div className="flex flex-col items-center">
-                  <span className="text-white/50">CPU</span>
-                  <span className="font-semibold text-emerald-300 tabular-nums">
-                    {Math.round(metrics.cpu_percent)}%
-                  </span>
+                <div className="grid grid-cols-3 gap-2 rounded-2xl bg-white/5 p-2 text-[11px]">
+                  <div className="flex flex-col items-center">
+                    <span className="text-white/50">CPU</span>
+                    <span className="font-semibold text-emerald-300 tabular-nums">
+                      {Math.round(metrics.cpu_percent)}%
+                    </span>
+                  </div>
+                  <div className="flex flex-col items-center">
+                    <span className="text-white/50">RAM</span>
+                    <span className="font-semibold text-violet-300 tabular-nums">
+                      {Math.round(metrics.ram_percent)}%
+                    </span>
+                  </div>
+                  <div className="flex flex-col items-center">
+                    <span className="text-white/50">Network</span>
+                    <span className="font-semibold text-sky-300 tabular-nums">
+                      {metrics.net_rx_kbps.toFixed(1)} KB/s
+                    </span>
+                  </div>
                 </div>
-                <div className="flex flex-col items-center">
-                  <span className="text-white/50">RAM</span>
-                  <span className="font-semibold text-violet-300 tabular-nums">
-                    {Math.round(metrics.ram_percent)}%
-                  </span>
-                </div>
-                <div className="flex flex-col items-center">
-                  <span className="text-white/50">Network</span>
-                  <span className="font-semibold text-sky-300 tabular-nums">
-                    {metrics.net_rx_kbps.toFixed(1)} KB/s
-                  </span>
-                </div>
-              </div>
-            </motion.div>
-          )}
-        </motion.div>
-      </div>
-    </div>
+              </motion.div>
+            )}
+          </motion.div>
+        </div>
+      )}
+    </motion.div>
   );
 }
 

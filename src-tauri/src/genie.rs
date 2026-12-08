@@ -92,7 +92,7 @@ fn dock_target_coords(app: &AppHandle, icon_viewport_x: Option<f64>) -> (f64, f6
         .unwrap_or(PhysicalPosition::new(0, 0));
     let dock_size = dock_win
         .outer_size()
-        .unwrap_or(PhysicalSize::new(820, 120));
+        .unwrap_or(PhysicalSize::new(1024, 260));
 
     let dock_left_logical = (dock_pos.x - monitor_x) as f64 / scale_factor;
     let dock_top_logical = (dock_pos.y - monitor_y) as f64 / scale_factor;

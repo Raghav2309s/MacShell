@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 #[cfg(target_os = "windows")]
@@ -11,9 +12,9 @@ use image::codecs::png::PngEncoder;
 #[cfg(target_os = "windows")]
 use image::{ExtendedColorType, ImageEncoder};
 #[cfg(target_os = "windows")]
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -23,7 +24,10 @@ use windows::Win32::Graphics::Gdi::{
 #[cfg(target_os = "windows")]
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 #[cfg(target_os = "windows")]
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM,
+};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -32,48 +36,57 @@ use windows::Win32::System::Threading::{
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 #[cfg(target_os = "windows")]
-use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+use windows::Win32::UI::Shell::{
+    IShellLinkW, SHGetFileInfoW, ShellExecuteW, ShellLink, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+};
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DestroyIcon, EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetIconInfo, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
-    HICON, ICONINFO, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    WS_CAPTION, WS_EX_TOOLWINDOW,
+    IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
+    GW_OWNER, HICON, ICONINFO, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 
 pub fn spawn_app(path: &str) -> Result<(), String> {
-    let trimmed = path.trim();
+    let trimmed = path.trim().to_string();
     if trimmed.is_empty() {
         return Err("Application path cannot be empty".to_string());
     }
 
-    match Command::new(trimmed).spawn() {
-        Ok(_) => Ok(()),
-        Err(primary_err) => {
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x08000000;
+    #[cfg(target_os = "windows")]
+    {
+        std::thread::spawn(move || {
+            let hr = unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            };
+            let should_uninit = hr.is_ok();
 
-                Command::new("cmd")
-                    .args(["/C", "start", "", trimmed])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .spawn()
-                    .map(|_| ())
-                    .map_err(|fallback_err| {
-                        format!(
-                            "Failed to launch '{}': {} (fallback: {})",
-                            trimmed, primary_err, fallback_err
-                        )
-                    })
+            let verb = to_wide_null("open");
+            let file = to_wide_null(&trimmed);
+            unsafe {
+                ShellExecuteW(
+                    None,
+                    PCWSTR(verb.as_ptr()),
+                    PCWSTR(file.as_ptr()),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                );
             }
-            #[cfg(not(target_os = "windows"))]
-            {
-                Err(format!("Failed to launch '{}': {}", trimmed, primary_err))
+
+            if should_uninit {
+                unsafe { CoUninitialize() };
             }
-        }
+        });
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = trimmed;
+        Ok(())
     }
 }
 
@@ -574,10 +587,56 @@ pub fn get_running_apps() -> Vec<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn target_exe_candidates(path: &str) -> Vec<String> {
+static LNK_TARGET_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn resolve_lnk_target_exe(lnk_path: &str) -> Option<String> {
+    let cache = LNK_TARGET_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = lnk_path.to_lowercase();
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
+        }
+    }
+
+    let _com = IconComGuard::init();
+    let resolved = (|| -> Option<String> {
+        let shell_link: IShellLinkW =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+        let persist_file: IPersistFile = shell_link.cast().ok()?;
+        let wide = to_wide_null(lnk_path);
+        unsafe { persist_file.Load(PCWSTR(wide.as_ptr()), STGM(0)) }.ok()?;
+
+        let mut buf = [0u16; 1024];
+        unsafe { shell_link.GetPath(&mut buf, std::ptr::null_mut(), 0) }.ok()?;
+        let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let target = String::from_utf16_lossy(&buf[..nul_pos]);
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Path::new(trimmed)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+    })();
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, resolved.clone());
+    }
+    resolved
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn target_exe_candidates(path: &str) -> Vec<String> {
     let trimmed = path.trim().to_lowercase();
     if trimmed == "ms-settings:" {
         return vec!["systemsettings.exe".to_string()];
+    }
+
+    if trimmed.ends_with(".lnk") {
+        if let Some(target_exe) = resolve_lnk_target_exe(path.trim()) {
+            return vec![target_exe];
+        }
     }
 
     let file_name = Path::new(&trimmed)
@@ -600,6 +659,25 @@ fn target_exe_candidates(path: &str) -> Vec<String> {
             }
         }
     }
+}
+
+#[tauri::command]
+pub fn resolve_process_candidates(paths: Vec<String>) -> HashMap<String, Vec<String>> {
+    let mut map = HashMap::new();
+    #[cfg(target_os = "windows")]
+    {
+        for p in paths {
+            let cands = target_exe_candidates(&p);
+            map.insert(p, cands);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for p in paths {
+            map.insert(p, Vec::new());
+        }
+    }
+    map
 }
 
 #[cfg(target_os = "windows")]
@@ -1080,6 +1158,310 @@ pub(crate) fn get_cursor_pos() -> Option<(i32, i32)> {
     let mut pt = windows::Win32::Foundation::POINT::default();
     unsafe { GetCursorPos(&mut pt) }.ok()?;
     Some((pt.x, pt.y))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowPreview {
+    pub hwnd_id: isize,
+    pub title: String,
+    pub thumbnail_data_url: String,
+}
+
+#[cfg(target_os = "windows")]
+fn read_window_title(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied > 0 {
+        String::from_utf16_lossy(&buf[..copied as usize])
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_scaled_window_thumbnail(
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Result<String, String> {
+    let screen_dc = unsafe { GetDC(None) };
+    if screen_dc.is_invalid() {
+        return Err("GetDC(None) failed".to_string());
+    }
+
+    let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+    if mem_dc.is_invalid() {
+        unsafe { ReleaseDC(None, screen_dc) };
+        return Err("CreateCompatibleDC failed".to_string());
+    }
+
+    let bitmap = unsafe { CreateCompatibleBitmap(screen_dc, width as i32, height as i32) };
+    if bitmap.is_invalid() {
+        unsafe {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+        }
+        return Err("CreateCompatibleBitmap failed".to_string());
+    }
+
+    let _cleanup = SnapshotCleanup {
+        screen_dc,
+        mem_dc,
+        bitmap,
+    };
+
+    let old_obj = unsafe { SelectObject(mem_dc, bitmap.into()) };
+    let printed = unsafe { PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)) }.as_bool();
+    if !printed {
+        let _ = unsafe {
+            BitBlt(
+                mem_dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                Some(screen_dc),
+                x,
+                y,
+                SRCCOPY,
+            )
+        };
+    }
+    unsafe { SelectObject(mem_dc, old_obj) };
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    let lines = unsafe {
+        GetDIBits(
+            mem_dc,
+            bitmap,
+            0,
+            height,
+            Some(pixels.as_mut_ptr() as *mut _),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 {
+        return Err("GetDIBits failed for preview".to_string());
+    }
+
+    for px in pixels.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+
+    let rgba = image::RgbaImage::from_raw(width, height, pixels)
+        .ok_or_else(|| "Invalid preview pixel buffer".to_string())?;
+
+    let scale = (max_w as f32 / width as f32)
+        .min(max_h as f32 / height as f32)
+        .min(1.0);
+    let tw = (width as f32 * scale).round().max(1.0) as u32;
+    let th = (height as f32 * scale).round().max(1.0) as u32;
+    let resized = image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle);
+
+    let mut png_bytes = Vec::new();
+    let encoder = PngEncoder::new(&mut png_bytes);
+    encoder
+        .write_image(
+            resized.as_raw(),
+            resized.width(),
+            resized.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| format!("Failed to encode preview PNG: {e}"))?;
+
+    let b64 = BASE64_STANDARD.encode(&png_bytes);
+    Ok(format!("data:image/png;base64,{b64}"))
+}
+
+#[tauri::command]
+pub async fn get_window_preview(path: String) -> Result<Option<WindowPreview>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let Some(hwnd) = find_matching_window(&path) else {
+                return Ok(None);
+            };
+
+            let title = read_window_title(hwnd);
+            if is_window_minimized(hwnd) {
+                return Ok(Some(WindowPreview {
+                    hwnd_id: hwnd.0 as isize,
+                    title: if title.is_empty() { path } else { title },
+                    thumbnail_data_url: String::new(),
+                }));
+            }
+
+            let Some((wx, wy, ww, wh)) = get_window_bounds(hwnd) else {
+                return Ok(None);
+            };
+
+            let thumbnail_data_url =
+                capture_scaled_window_thumbnail(hwnd, wx, wy, ww, wh, 220, 135)
+                    .unwrap_or_default();
+
+            Ok(Some(WindowPreview {
+                hwnd_id: hwnd.0 as isize,
+                title: if title.is_empty() { path } else { title },
+                thumbnail_data_url,
+            }))
+        })
+        .await
+        .map_err(|e| format!("Preview task failed: {e}"))?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub fn close_app_window(hwnd_id: isize) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if hwnd_id != 0 {
+            let hwnd = HWND(hwnd_id as *mut core::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_id;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledApp {
+    pub name: String,
+    pub path: String,
+    pub icon_data_url: Option<String>,
+}
+
+#[cfg(target_os = "windows")]
+fn collect_shortcuts_recursive(
+    dir: &Path,
+    depth: usize,
+    by_name: &mut HashMap<String, (String, PathBuf)>,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_shortcuts_recursive(&path, depth + 1, by_name);
+            continue;
+        }
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+            .unwrap_or_default();
+        if ext != "lnk" && ext != "exe" {
+            continue;
+        }
+
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let display_name = stem.trim().to_string();
+        if display_name.is_empty() {
+            continue;
+        }
+
+        let lower = display_name.to_lowercase();
+        if lower.contains("uninstall")
+            || lower.contains("readme")
+            || lower.contains("release notes")
+            || lower.contains("documentation")
+            || lower.contains("website")
+            || lower.contains("license")
+        {
+            continue;
+        }
+
+        by_name.entry(lower).or_insert((display_name, path));
+    }
+}
+
+#[tauri::command]
+pub async fn scan_installed_apps() -> Result<Vec<InstalledApp>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            let _com = IconComGuard::init();
+            let mut by_name: HashMap<String, (String, PathBuf)> = HashMap::new();
+
+            for env_var in ["ProgramData", "APPDATA"] {
+                if let Some(base) = std::env::var_os(env_var) {
+                    let start_dir = PathBuf::from(base)
+                        .join("Microsoft")
+                        .join("Windows")
+                        .join("Start Menu")
+                        .join("Programs");
+                    if start_dir.is_dir() {
+                        collect_shortcuts_recursive(&start_dir, 0, &mut by_name);
+                    }
+                }
+            }
+
+            let mut items: Vec<(String, PathBuf)> = by_name.into_values().collect();
+            items.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+            let apps = items
+                .into_iter()
+                .map(|(name, path)| {
+                    let path_str = path.to_string_lossy().to_string();
+                    let icon_data_url = get_exe_icon(path_str.clone()).ok();
+                    InstalledApp {
+                        name,
+                        path: path_str,
+                        icon_data_url,
+                    }
+                })
+                .collect();
+
+            Ok(apps)
+        })
+        .await
+        .map_err(|e| format!("Start Menu scan failed: {e}"))?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(Vec::new())
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]
