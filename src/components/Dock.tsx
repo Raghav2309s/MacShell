@@ -121,7 +121,7 @@ interface DockIconProps {
   mouseX: MotionValue<number>;
   isActive: boolean;
   isMenuOpen: boolean;
-  onActivate: (app: PinnedAppRecord) => void;
+  onActivate: (app: PinnedAppRecord, iconCenterX: number) => void;
   onOpenMenu: (app: PinnedAppRecord) => void;
   onUnpin: (app: PinnedAppRecord) => void;
 }
@@ -179,7 +179,11 @@ function DockIcon({
         whileTap={{ scale: 0.9 }}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
-        onClick={() => onActivate(app)}
+        onClick={() => {
+          const bounds = buttonRef.current?.getBoundingClientRect();
+          const centerX = bounds ? bounds.x + bounds.width / 2 : 410;
+          onActivate(app, centerX);
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -403,15 +407,18 @@ export function Dock() {
     };
   }, [contextMenuPath]);
 
-  async function handleActivate(app: PinnedAppRecord) {
+  async function handleActivate(app: PinnedAppRecord, iconCenterX: number) {
     setContextMenuPath(null);
     try {
-      await invoke("focus_or_launch_app", { path: app.path });
+      await invoke("dock_or_minimize_app", {
+        path: app.path,
+        iconCenterX,
+      });
       window.setTimeout(() => {
         void syncRunningApps();
-      }, 250);
+      }, 300);
     } catch (error) {
-      console.error(`Failed to focus or launch ${app.name}:`, error);
+      console.error(`Failed to focus, launch, or minimize ${app.name}:`, error);
     }
   }
 

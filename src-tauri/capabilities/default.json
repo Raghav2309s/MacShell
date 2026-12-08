@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capabilities for MacShell windows",
-  "windows": ["main", "menubar", "control-center", "widgets", "screenshot-overlay", "screenshot-preview"],
+  "windows": ["main", "menubar", "control-center", "widgets", "screenshot-overlay", "screenshot-preview", "genie-overlay"],
   "permissions": [
     "core:default",
     "opener:default",

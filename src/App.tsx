@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import ControlCenter from "./components/ControlCenter";
 import Dock from "./components/Dock";
+import GenieOverlay from "./components/GenieOverlay";
 import MenuBar from "./components/MenuBar";
 import ScreenshotOverlay from "./components/ScreenshotOverlay";
 import ScreenshotPreview from "./components/ScreenshotPreview";
@@ -31,6 +32,8 @@ function App() {
         <ScreenshotOverlay />
       ) : windowLabel === "screenshot-preview" ? (
         <ScreenshotPreview />
+      ) : windowLabel === "genie-overlay" ? (
+        <GenieOverlay />
       ) : (
         <Dock />
       )}

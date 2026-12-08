@@ -297,6 +297,14 @@ export function MenuBar() {
     ],
     Window: [
       {
+        label: "Minimize",
+        shortcut: "Genie",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("minimize_active_window");
+        },
+      },
+      {
         label: "Open Task Manager",
         shortcut: "Ctrl+Shift+Esc",
         action: () => launchTarget("taskmgr.exe"),

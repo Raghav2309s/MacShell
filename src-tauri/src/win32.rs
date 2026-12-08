@@ -11,12 +11,15 @@ use image::{ExtendedColorType, ImageEncoder};
 #[cfg(target_os = "windows")]
 use windows::core::{BOOL, PCWSTR, PWSTR};
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    GetObjectW, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HDC, SRCCOPY,
 };
+#[cfg(target_os = "windows")]
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -27,10 +30,10 @@ use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_L
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DestroyIcon, EnumChildWindows, EnumWindows, GetClassNameW,
-    GetForegroundWindow, GetIconInfo, GetShellWindow, GetWindow, GetWindowLongW,
+    GetForegroundWindow, GetIconInfo, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, SW_RESTORE, SW_SHOW,
-    WS_EX_TOOLWINDOW,
+    SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, WS_EX_TOOLWINDOW,
 };
 
 pub fn spawn_app(path: &str) -> Result<(), String> {
@@ -578,26 +581,244 @@ fn focus_hwnd(hwnd: HWND) {
 pub fn focus_or_launch_app(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let targets = target_exe_candidates(&path);
-        if !targets.is_empty() {
-            let mut state = FindWindowState {
-                targets,
-                found: None,
-            };
-            unsafe {
-                let _ = EnumWindows(
-                    Some(find_matching_window_proc),
-                    LPARAM(&mut state as *mut FindWindowState as isize),
-                );
-            }
-            if let Some(hwnd) = state.found {
-                focus_hwnd(hwnd);
-                return Ok(());
-            }
+        if let Some(hwnd) = find_matching_window(&path) {
+            focus_hwnd(hwnd);
+            return Ok(());
         }
     }
 
     spawn_app(&path)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn find_matching_window(path: &str) -> Option<HWND> {
+    let targets = target_exe_candidates(path);
+    if targets.is_empty() {
+        return None;
+    }
+
+    let mut state = FindWindowState {
+        targets,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(find_matching_window_proc),
+            LPARAM(&mut state as *mut FindWindowState as isize),
+        );
+    }
+    state.found
+}
+
+#[cfg(target_os = "windows")]
+struct TopmostAppState {
+    found: Option<(HWND, String)>,
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn topmost_non_macshell_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !is_app_window(hwnd) || unsafe { IsIconic(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+
+    if let Some(exe_name) = resolve_window_exe(hwnd) {
+        if exe_name.eq_ignore_ascii_case("macshell.exe") {
+            return BOOL(1);
+        }
+        if exe_name == "explorer.exe" {
+            let class_name = get_window_class(hwnd);
+            if matches!(
+                class_name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return BOOL(1);
+            }
+        }
+        let state = unsafe { &mut *(lparam.0 as *mut TopmostAppState) };
+        state.found = Some((hwnd, exe_name));
+        return BOOL(0);
+    }
+
+    BOOL(1)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn topmost_non_macshell_window() -> Option<(HWND, String)> {
+    let mut state = TopmostAppState { found: None };
+    unsafe {
+        let _ = EnumWindows(
+            Some(topmost_non_macshell_proc),
+            LPARAM(&mut state as *mut TopmostAppState as isize),
+        );
+    }
+    state.found
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn is_window_minimized(hwnd: HWND) -> bool {
+    unsafe { IsIconic(hwnd) }.as_bool()
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn focus_window_hwnd(hwnd: HWND) {
+    focus_hwnd(hwnd);
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn minimize_window_hwnd(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn get_window_bounds(hwnd: HWND) -> Option<(i32, i32, u32, u32)> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    let width = (rect.right - rect.left).max(1) as u32;
+    let height = (rect.bottom - rect.top).max(1) as u32;
+    Some((rect.left, rect.top, width, height))
+}
+
+#[cfg(target_os = "windows")]
+struct SnapshotCleanup {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SnapshotCleanup {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.bitmap.is_invalid() {
+                let _ = DeleteObject(self.bitmap.into());
+            }
+            if !self.mem_dc.is_invalid() {
+                let _ = DeleteDC(self.mem_dc);
+            }
+            if !self.screen_dc.is_invalid() {
+                let _ = ReleaseDC(None, self.screen_dc);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn capture_window_snapshot_data_url(
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    let screen_dc = unsafe { GetDC(None) };
+    if screen_dc.is_invalid() {
+        return Err("GetDC(None) failed".to_string());
+    }
+
+    let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+    if mem_dc.is_invalid() {
+        unsafe { ReleaseDC(None, screen_dc) };
+        return Err("CreateCompatibleDC failed".to_string());
+    }
+
+    let bitmap = unsafe { CreateCompatibleBitmap(screen_dc, width as i32, height as i32) };
+    if bitmap.is_invalid() {
+        unsafe {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+        }
+        return Err("CreateCompatibleBitmap failed".to_string());
+    }
+
+    let _cleanup = SnapshotCleanup {
+        screen_dc,
+        mem_dc,
+        bitmap,
+    };
+
+    let old_obj = unsafe { SelectObject(mem_dc, bitmap.into()) };
+    // PW_RENDERFULLCONTENT = 2 captures modern DWM/DirectComposition windows reliably.
+    let printed = unsafe { PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(2)) }.as_bool();
+    if !printed {
+        let _ = unsafe {
+            BitBlt(
+                mem_dc,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                Some(screen_dc),
+                x,
+                y,
+                SRCCOPY,
+            )
+        };
+    }
+    unsafe { SelectObject(mem_dc, old_obj) };
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    let lines = unsafe {
+        GetDIBits(
+            mem_dc,
+            bitmap,
+            0,
+            height,
+            Some(pixels.as_mut_ptr() as *mut _),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 {
+        return Err("GetDIBits failed for window snapshot".to_string());
+    }
+
+    for px in pixels.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+
+    let rgba = image::RgbaImage::from_raw(width, height, pixels)
+        .ok_or_else(|| "Invalid snapshot pixel buffer".to_string())?;
+
+    // Downscale large snapshots so the Genie warp animation runs smoothly at 60fps.
+    let max_dim = 680u32;
+    let final_img = if width > max_dim || height > max_dim {
+        let scale = (max_dim as f32 / width.max(height) as f32).min(1.0);
+        let nw = (width as f32 * scale).round().max(1.0) as u32;
+        let nh = (height as f32 * scale).round().max(1.0) as u32;
+        image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle)
+    } else {
+        rgba
+    };
+
+    let mut png_bytes = Vec::new();
+    let encoder = PngEncoder::new(&mut png_bytes);
+    encoder
+        .write_image(
+            final_img.as_raw(),
+            final_img.width(),
+            final_img.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| format!("Failed to encode snapshot PNG: {e}"))?;
+
+    let b64 = BASE64_STANDARD.encode(&png_bytes);
+    Ok(format!("data:image/png;base64,{b64}"))
 }
 
 #[cfg(all(test, target_os = "windows"))]

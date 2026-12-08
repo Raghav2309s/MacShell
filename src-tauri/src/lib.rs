@@ -1,15 +1,20 @@
 mod controls;
+mod genie;
 mod media;
 mod metrics;
 mod pinned;
 mod screenshot;
+mod system_integration;
 mod win32;
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, RunEvent, Size,
+    WindowEvent,
+};
 use tauri_plugin_dialog::DialogExt;
 
 const MENUBAR_HEIGHT: u32 = 34;
@@ -110,7 +115,9 @@ fn position_widgets_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
         let x = monitor_pos.x + (16.0 * scale_factor).round() as i32;
         let y = monitor_pos.y + (48.0 * scale_factor).round() as i32;
         let width = (320.0 * scale_factor).round() as u32;
-        let max_height = (work_area.position.y + work_area.size.height as i32 - y - (16.0 * scale_factor).round() as i32)
+        let max_height = (work_area.position.y + work_area.size.height as i32
+            - y
+            - (16.0 * scale_factor).round() as i32)
             .max(360) as u32;
         let height = ((680.0 * scale_factor).round() as u32).min(max_height);
 
@@ -184,6 +191,7 @@ fn toggle_dock(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn quit_app(app: AppHandle) {
+    system_integration::cleanup_appbar();
     app.exit(0);
 }
 
@@ -241,6 +249,19 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let toggle_widgets_item =
         MenuItemBuilder::with_id("toggle_widgets", "Show/Hide Widgets").build(app)?;
     let pin_item = MenuItemBuilder::with_id("pin_app", "Pin App").build(app)?;
+
+    let start_checked = system_integration::is_start_with_windows_enabled();
+    let start_with_windows_item =
+        CheckMenuItemBuilder::with_id("start_with_windows", "Start with Windows")
+            .checked(start_checked)
+            .build(app)?;
+
+    let reserve_checked = system_integration::load_reserve_menubar_pref(app.handle());
+    let reserve_menubar_item =
+        CheckMenuItemBuilder::with_id("reserve_menubar_space", "Reserve Top Menu Bar Space")
+            .checked(reserve_checked)
+            .build(app)?;
+
     let quit_item = MenuItemBuilder::with_id("quit", "Quit MacShell").build(app)?;
 
     let menu = MenuBuilder::new(app)
@@ -248,14 +269,20 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .item(&toggle_widgets_item)
         .item(&pin_item)
         .separator()
+        .item(&start_with_windows_item)
+        .item(&reserve_menubar_item)
+        .separator()
         .item(&quit_item)
         .build()?;
+
+    let start_item_handle = start_with_windows_item.clone();
+    let reserve_item_handle = reserve_menubar_item.clone();
 
     let mut tray_builder = TrayIconBuilder::new()
         .menu(&menu)
         .tooltip("MacShell")
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
+        .on_menu_event(move |app, event| match event.id().as_ref() {
             "toggle_dock" => toggle_dock_visibility(app),
             "toggle_widgets" => {
                 let _ = toggle_widgets(app.clone());
@@ -284,7 +311,27 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                         }
                     });
             }
-            "quit" => app.exit(0),
+            "start_with_windows" => {
+                let next = !system_integration::is_start_with_windows_enabled();
+                if let Ok(applied) = system_integration::set_start_with_windows(next) {
+                    let _ = start_item_handle.set_checked(applied);
+                }
+            }
+            "reserve_menubar_space" => {
+                let current = system_integration::load_reserve_menubar_pref(app);
+                let applied = system_integration::set_appbar_reservation(app, !current);
+                let _ = reserve_item_handle.set_checked(applied);
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = position_dock_window(&main_win);
+                }
+                if let Some(widgets_win) = app.get_webview_window("widgets") {
+                    let _ = position_widgets_window(&widgets_win);
+                }
+            }
+            "quit" => {
+                system_integration::cleanup_appbar();
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -308,12 +355,15 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             if let Some(menubar_window) = app.get_webview_window("menubar") {
                 position_menubar_window(&menubar_window)?;
+                if system_integration::load_reserve_menubar_pref(app.handle()) {
+                    system_integration::set_appbar_reservation(app.handle(), true);
+                }
             }
             if let Some(main_window) = app.get_webview_window("main") {
                 position_dock_window(&main_window)?;
@@ -366,8 +416,17 @@ pub fn run() {
             screenshot::cancel_screenshot_overlay,
             screenshot::hide_screenshot_preview,
             screenshot::open_screenshot_file,
-            screenshot::capture_screen_region
+            screenshot::capture_screen_region,
+            genie::dock_or_minimize_app,
+            genie::minimize_active_window,
+            genie::finish_genie_minimize
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|_app_handle, event| {
+        if let RunEvent::Exit = event {
+            system_integration::cleanup_appbar();
+        }
+    });
 }
