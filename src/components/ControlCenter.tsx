@@ -272,14 +272,14 @@ export function ControlCenter() {
                     onClick={() => toggleControlVisibility(ctrl.id)}
                     className={`flex cursor-pointer items-center justify-between rounded-xl border px-3 py-2.5 text-left transition-colors ${
                       active
-                        ? "border-sky-400/40 bg-sky-500/20 text-white"
+                        ? "border-[#007AFF]/50 bg-[#007AFF]/20 text-white"
                         : "border-white/10 bg-white/5 text-white/55 hover:bg-white/10"
                     }`}
                   >
                     <span className="font-medium">{ctrl.label}</span>
                     <span
                       className={`flex h-5 w-5 items-center justify-center rounded-full ${
-                        active ? "bg-sky-500 text-white" : "bg-white/10 text-white/40"
+                        active ? "bg-[#007AFF] text-white" : "bg-white/10 text-white/40"
                       }`}
                     >
                       {active ? (
@@ -304,7 +304,7 @@ export function ControlCenter() {
                         onClick={() => void handleOpenSettings("ms-settings:network-wifi")}
                         className="flex cursor-pointer items-center gap-2.5 rounded-xl p-1 text-left transition-colors hover:bg-white/10"
                       >
-                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-sky-500 text-white shadow-sm">
+                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#007AFF] text-white shadow-sm">
                           <Wifi className="h-3.5 w-3.5" />
                         </span>
                         <div className="min-w-0">
@@ -318,7 +318,7 @@ export function ControlCenter() {
                         onClick={() => void handleOpenSettings("ms-settings:bluetooth")}
                         className="flex cursor-pointer items-center gap-2.5 rounded-xl p-1 text-left transition-colors hover:bg-white/10"
                       >
-                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-blue-500 text-white shadow-sm">
+                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#007AFF] text-white shadow-sm">
                           <Bluetooth className="h-3.5 w-3.5" />
                         </span>
                         <div className="min-w-0">
@@ -339,7 +339,7 @@ export function ControlCenter() {
                         <span
                           className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors ${
                             focusMode
-                              ? "bg-indigo-500 text-white shadow-sm"
+                              ? "bg-[#007AFF] text-white shadow-sm"
                               : "bg-white/15 text-white/75"
                           }`}
                         >
@@ -360,17 +360,17 @@ export function ControlCenter() {
                       <button
                         type="button"
                         onClick={() => void handleToggleDarkMode()}
-                        className={`flex flex-1 cursor-pointer items-center gap-2.5 rounded-2xl border border-white/15 p-2.5 text-left backdrop-blur-2xl transition-colors ${
+                        className={`flex flex-1 cursor-pointer items-center gap-2.5 rounded-2xl border p-2.5 text-left backdrop-blur-2xl transition-colors ${
                           state.dark_mode
-                            ? "bg-neutral-900/80 hover:bg-white/15"
-                            : "bg-amber-400/20 hover:bg-amber-400/30"
+                            ? "border-[#007AFF]/40 bg-[#007AFF]/20 hover:bg-[#007AFF]/30"
+                            : "border-white/15 bg-neutral-900/80 hover:bg-white/15"
                         }`}
                       >
                         <span
                           className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
                             state.dark_mode
-                              ? "bg-violet-500 text-white"
-                              : "bg-amber-400 text-neutral-950"
+                              ? "bg-[#007AFF] text-white"
+                              : "bg-white text-neutral-900"
                           }`}
                         >
                           {state.dark_mode ? (
@@ -395,13 +395,17 @@ export function ControlCenter() {
                           setNightLightHint((prev) => !prev);
                           void handleOpenSettings("ms-settings:nightlight");
                         }}
-                        className="flex flex-1 cursor-pointer items-center gap-2.5 rounded-2xl border border-white/15 bg-neutral-900/80 p-2.5 text-left backdrop-blur-2xl transition-colors hover:bg-white/15"
+                        className={`flex flex-1 cursor-pointer items-center gap-2.5 rounded-2xl border p-2.5 text-left backdrop-blur-2xl transition-colors ${
+                          nightLightHint
+                            ? "border-[#007AFF]/40 bg-[#007AFF]/20 hover:bg-[#007AFF]/30"
+                            : "border-white/15 bg-neutral-900/80 hover:bg-white/15"
+                        }`}
                       >
                         <span
                           className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
                             nightLightHint
-                              ? "bg-orange-500 text-white"
-                              : "bg-orange-500/25 text-orange-300"
+                              ? "bg-[#007AFF] text-white"
+                              : "bg-white/15 text-white/85"
                           }`}
                         >
                           <Sun className="h-4 w-4" />
@@ -428,7 +432,7 @@ export function ControlCenter() {
                     </span>
                   </div>
                   <div className="flex items-center gap-2.5">
-                    <Sun className="h-4 w-4 shrink-0 text-amber-300" />
+                    <Sun className="h-4 w-4 shrink-0 text-white/85" />
                     <input
                       type="range"
                       min={0}
@@ -460,9 +464,9 @@ export function ControlCenter() {
                       className="cursor-pointer rounded-md p-0.5 text-white/85 hover:bg-white/15 hover:text-white"
                     >
                       {state.is_muted || state.volume_percent === 0 ? (
-                        <VolumeX className="h-4 w-4 text-rose-400" />
+                        <VolumeX className="h-4 w-4 text-white/60" />
                       ) : (
-                        <Volume2 className="h-4 w-4 text-sky-300" />
+                        <Volume2 className="h-4 w-4 text-white/90" />
                       )}
                     </button>
                     <input
@@ -487,7 +491,7 @@ export function ControlCenter() {
                       onClick={() => void handleQuickNote()}
                       className="flex cursor-pointer items-center gap-2.5 rounded-2xl border border-white/15 bg-neutral-900/80 p-3 text-left backdrop-blur-2xl transition-colors hover:bg-white/15"
                     >
-                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-amber-400/20 text-amber-300">
+                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#007AFF] text-white">
                         <FileEdit className="h-3.5 w-3.5" />
                       </span>
                       <div className="min-w-0">

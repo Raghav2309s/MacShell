@@ -3,6 +3,9 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import ControlCenter from "./components/ControlCenter";
 import Dock from "./components/Dock";
 import MenuBar from "./components/MenuBar";
+import ScreenshotOverlay from "./components/ScreenshotOverlay";
+import ScreenshotPreview from "./components/ScreenshotPreview";
+import Widgets from "./components/Widgets";
 import "./App.css";
 
 function getWindowLabel(): string {
@@ -22,6 +25,12 @@ function App() {
         <MenuBar />
       ) : windowLabel === "control-center" ? (
         <ControlCenter />
+      ) : windowLabel === "widgets" ? (
+        <Widgets />
+      ) : windowLabel === "screenshot-overlay" ? (
+        <ScreenshotOverlay />
+      ) : windowLabel === "screenshot-preview" ? (
+        <ScreenshotPreview />
       ) : (
         <Dock />
       )}

@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities for MacShell dock, menu bar, and control center windows",
-  "windows": ["main", "menubar", "control-center"],
+  "description": "Capabilities for MacShell windows",
+  "windows": ["main", "menubar", "control-center", "widgets", "screenshot-overlay", "screenshot-preview"],
   "permissions": [
     "core:default",
     "opener:default",

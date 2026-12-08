@@ -75,6 +75,12 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 #[cfg(target_os = "windows")]
 fn resolve_exe_path(input: &str) -> Option<PathBuf> {
     let trimmed = input.trim();
+    if trimmed.eq_ignore_ascii_case("ms-settings:") {
+        let settings_exe = PathBuf::from(r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe");
+        if settings_exe.is_file() {
+            return Some(settings_exe);
+        }
+    }
     if trimmed.is_empty() || trimmed.ends_with(':') {
         return None;
     }

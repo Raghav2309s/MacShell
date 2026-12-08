@@ -1,6 +1,8 @@
 mod controls;
+mod media;
 mod metrics;
 mod pinned;
+mod screenshot;
 mod win32;
 
 use std::sync::{Mutex, OnceLock};
@@ -81,19 +83,40 @@ fn position_control_center_window(window: &tauri::WebviewWindow) -> tauri::Resul
         let monitor_pos = monitor.position();
         let monitor_size = monitor.size();
 
-        let window_size = match window.outer_size() {
-            Ok(size) if size.width > 0 && size.height > 0 => size,
-            _ => PhysicalSize::new(
-                (340.0 * scale_factor).round() as u32,
-                (480.0 * scale_factor).round() as u32,
-            ),
-        };
-
+        let cc_width = (340.0 * scale_factor).round() as i32;
+        let cc_height = (480.0 * scale_factor).round() as u32;
         let right_margin = (12.0 * scale_factor).round() as i32;
         let top_y = monitor_pos.y + (38.0 * scale_factor).round() as i32;
-        let x = monitor_pos.x + monitor_size.width as i32 - window_size.width as i32 - right_margin;
+        let x = monitor_pos.x + monitor_size.width as i32 - cc_width - right_margin;
 
+        window.set_size(Size::Physical(PhysicalSize::new(cc_width as u32, cc_height)))?;
         window.set_position(Position::Physical(PhysicalPosition::new(x, top_y)))?;
+    }
+
+    Ok(())
+}
+
+fn position_widgets_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let monitor = match window.primary_monitor()? {
+        Some(m) => Some(m),
+        None => window.current_monitor()?,
+    };
+
+    if let Some(monitor) = monitor {
+        let scale_factor = monitor.scale_factor();
+        let monitor_pos = monitor.position();
+        let work_area = monitor.work_area();
+
+        let x = monitor_pos.x + (16.0 * scale_factor).round() as i32;
+        let y = monitor_pos.y + (48.0 * scale_factor).round() as i32;
+        let width = (320.0 * scale_factor).round() as u32;
+        let max_height = (work_area.position.y + work_area.size.height as i32 - y - (16.0 * scale_factor).round() as i32)
+            .max(360) as u32;
+        let height = ((680.0 * scale_factor).round() as u32).min(max_height);
+
+        window.set_size(Size::Physical(PhysicalSize::new(width, height)))?;
+        window.set_position(Position::Physical(PhysicalPosition::new(x, y)))?;
+        let _ = window.set_always_on_bottom(true);
     }
 
     Ok(())
@@ -135,6 +158,33 @@ fn hide_control_center(app: AppHandle) -> Result<(), String> {
         let _ = window.hide();
     }
     Ok(())
+}
+
+#[tauri::command]
+fn toggle_widgets(app: AppHandle) -> Result<bool, String> {
+    let window = app
+        .get_webview_window("widgets")
+        .ok_or_else(|| "widgets window not found".to_string())?;
+
+    if window.is_visible().unwrap_or(true) {
+        let _ = window.hide();
+        Ok(false)
+    } else {
+        let _ = position_widgets_window(&window);
+        let _ = window.show();
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+fn toggle_dock(app: AppHandle) -> Result<(), String> {
+    toggle_dock_visibility(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
 }
 
 fn position_dock_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
@@ -188,11 +238,14 @@ fn toggle_dock_visibility(app: &AppHandle) {
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let toggle_item = MenuItemBuilder::with_id("toggle_dock", "Show/Hide Dock").build(app)?;
+    let toggle_widgets_item =
+        MenuItemBuilder::with_id("toggle_widgets", "Show/Hide Widgets").build(app)?;
     let pin_item = MenuItemBuilder::with_id("pin_app", "Pin App").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "Quit MacShell").build(app)?;
 
     let menu = MenuBuilder::new(app)
         .item(&toggle_item)
+        .item(&toggle_widgets_item)
         .item(&pin_item)
         .separator()
         .item(&quit_item)
@@ -204,6 +257,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "toggle_dock" => toggle_dock_visibility(app),
+            "toggle_widgets" => {
+                let _ = toggle_widgets(app.clone());
+            }
             "pin_app" => {
                 let app_handle = app.clone();
                 app.dialog()
@@ -262,6 +318,9 @@ pub fn run() {
             if let Some(main_window) = app.get_webview_window("main") {
                 position_dock_window(&main_window)?;
             }
+            if let Some(widgets_window) = app.get_webview_window("widgets") {
+                position_widgets_window(&widgets_window)?;
+            }
             if let Some(cc_window) = app.get_webview_window("control-center") {
                 let _ = position_control_center_window(&cc_window);
                 let cc_clone = cc_window.clone();
@@ -284,6 +343,9 @@ pub fn run() {
             set_menubar_height,
             toggle_control_center,
             hide_control_center,
+            toggle_widgets,
+            toggle_dock,
+            quit_app,
             win32::get_exe_icon,
             win32::get_running_apps,
             win32::focus_or_launch_app,
@@ -297,7 +359,14 @@ pub fn run() {
             controls::set_muted,
             controls::set_brightness,
             controls::set_dark_mode,
-            controls::open_settings_page
+            controls::open_settings_page,
+            media::get_media_info,
+            media::media_control,
+            screenshot::start_screenshot_overlay,
+            screenshot::cancel_screenshot_overlay,
+            screenshot::hide_screenshot_preview,
+            screenshot::open_screenshot_file,
+            screenshot::capture_screen_region
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

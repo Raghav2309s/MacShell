@@ -13,6 +13,7 @@ import {
   Activity,
   AppWindow,
   Calculator,
+  Camera,
   FileText,
   FolderOpen,
   Globe,
@@ -220,12 +221,23 @@ function DockIcon({
   );
 }
 
-interface PinAppButtonProps {
+interface DockActionButtonProps {
+  label: string;
+  ariaLabel: string;
+  icon: LucideIcon;
   mouseX: MotionValue<number>;
-  onPinClick: () => void;
+  onClick: () => void;
+  buttonClassName?: string;
 }
 
-function PinAppButton({ mouseX, onPinClick }: PinAppButtonProps) {
+function DockActionButton({
+  label,
+  ariaLabel,
+  icon: Icon,
+  mouseX,
+  onClick,
+  buttonClassName = "border border-dashed border-white/30 bg-white/10 text-white/85 hover:border-white/55 hover:bg-white/20 hover:text-white",
+}: DockActionButtonProps) {
   const { buttonRef, size, innerIconSize } = useDockMagnification(mouseX);
   const [hovered, setHovered] = useState(false);
 
@@ -238,26 +250,26 @@ function PinAppButton({ mouseX, onPinClick }: PinAppButtonProps) {
           transition={{ duration: 0.12 }}
           className="pointer-events-none absolute -top-6 whitespace-nowrap rounded-md border border-white/15 bg-neutral-900/85 px-2 py-0.5 text-[11px] font-medium leading-4 text-white/95 shadow-md backdrop-blur-md"
         >
-          Pin App
+          {label}
         </motion.span>
       )}
 
       <motion.button
         ref={buttonRef}
         type="button"
-        aria-label="Pin application"
+        aria-label={ariaLabel}
         style={{ width: size, height: size }}
         whileTap={{ scale: 0.9 }}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
-        onClick={onPinClick}
-        className="group relative flex cursor-pointer items-center justify-center rounded-xl border border-dashed border-white/30 bg-white/10 text-white/85 shadow-[0_4px_12px_rgba(0,0,0,0.22)] transition-colors hover:border-white/55 hover:bg-white/20 hover:text-white focus:outline-none"
+        onClick={onClick}
+        className={`group relative flex cursor-pointer items-center justify-center rounded-xl shadow-[0_4px_12px_rgba(0,0,0,0.22)] transition-colors focus:outline-none ${buttonClassName}`}
       >
         <motion.span
           style={{ width: innerIconSize, height: innerIconSize }}
           className="flex items-center justify-center"
         >
-          <Plus className="h-full w-full" strokeWidth={2.2} />
+          <Icon className="h-full w-full" strokeWidth={2.2} />
         </motion.span>
       </motion.button>
 
@@ -437,6 +449,15 @@ export function Dock() {
     }
   }
 
+  async function handleStartScreenshot() {
+    setContextMenuPath(null);
+    try {
+      await invoke("start_screenshot_overlay");
+    } catch (error) {
+      console.error("Failed to start screenshot overlay:", error);
+    }
+  }
+
   return (
     <div className="flex h-full w-full items-end justify-center pb-2">
       <nav
@@ -473,7 +494,22 @@ export function Dock() {
           className="mx-0.5 mb-2.5 h-7 w-px shrink-0 bg-white/20"
         />
 
-        <PinAppButton mouseX={mouseX} onPinClick={handlePinApp} />
+        <DockActionButton
+          label="Screenshot"
+          ariaLabel="Take region screenshot"
+          icon={Camera}
+          mouseX={mouseX}
+          onClick={handleStartScreenshot}
+          buttonClassName="bg-gradient-to-br from-[#007AFF] to-blue-600 text-white ring-1 ring-white/25 hover:ring-white/45"
+        />
+
+        <DockActionButton
+          label="Pin App"
+          ariaLabel="Pin application"
+          icon={Plus}
+          mouseX={mouseX}
+          onClick={handlePinApp}
+        />
       </nav>
     </div>
   );

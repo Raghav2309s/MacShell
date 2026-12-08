@@ -6,6 +6,7 @@ import {
   ArrowDown,
   Battery,
   BatteryCharging,
+  Camera,
   Command,
   Cpu,
   MemoryStick,
@@ -25,7 +26,14 @@ export interface SystemMetrics {
   active_window_title: string;
 }
 
-type MenuKey = "File" | "Edit" | "View" | "Window" | "Help";
+interface ScreenshotCapturedPayload {
+  file_path: string;
+  file_name: string;
+  width: number;
+  height: number;
+}
+
+type MenuKey = "MacShell" | "File" | "Edit" | "View" | "Window" | "Help";
 
 interface MenuItemAction {
   label: string;
@@ -34,6 +42,7 @@ interface MenuItemAction {
 }
 
 const MENUBAR_BASE_HEIGHT = 34;
+const MENUBAR_DROPDOWN_HEIGHT = 260;
 const METRICS_POLL_MS = 1500;
 
 const INITIAL_METRICS: SystemMetrics = {
@@ -64,20 +73,26 @@ export function MenuBar() {
   const [openMenu, setOpenMenu] = useState<MenuKey | null>(null);
   const [islandExpanded, setIslandExpanded] = useState(false);
   const [islandNotice, setIslandNotice] = useState<string | null>(null);
+  const [islandIcon, setIslandIcon] = useState<"sparkle" | "camera">("sparkle");
   const noticeTimerRef = useRef<number | null>(null);
 
-  const showIslandActivity = useCallback((message: string, autoCollapseMs = 3500) => {
-    setIslandNotice(message);
-    setIslandExpanded(true);
-    if (noticeTimerRef.current !== null) {
-      window.clearTimeout(noticeTimerRef.current);
-    }
-    noticeTimerRef.current = window.setTimeout(() => {
-      setIslandExpanded(false);
-      setIslandNotice(null);
-      noticeTimerRef.current = null;
-    }, autoCollapseMs);
-  }, []);
+  const showIslandActivity = useCallback(
+    (message: string, autoCollapseMs = 3500, icon: "sparkle" | "camera" = "sparkle") => {
+      setIslandIcon(icon);
+      setIslandNotice(message);
+      setIslandExpanded(true);
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+      noticeTimerRef.current = window.setTimeout(() => {
+        setIslandExpanded(false);
+        setIslandNotice(null);
+        setIslandIcon("sparkle");
+        noticeTimerRef.current = null;
+      }, autoCollapseMs);
+    },
+    [],
+  );
 
   const refreshMetrics = useCallback(async () => {
     try {
@@ -105,7 +120,7 @@ export function MenuBar() {
   }, [refreshMetrics]);
 
   useEffect(() => {
-    const unlistenPromise = listen<Array<{ name: string }>>(
+    const unlistenPinned = listen<Array<{ name: string }>>(
       "pinned-apps-updated",
       (event) => {
         showIslandActivity(
@@ -115,19 +130,32 @@ export function MenuBar() {
       },
     );
 
+    const unlistenScreenshot = listen<ScreenshotCapturedPayload>(
+      "screenshot-captured",
+      (event) => {
+        const { file_name, width, height } = event.payload;
+        showIslandActivity(
+          `Screenshot Saved • ${file_name} (${width}×${height})`,
+          4000,
+          "camera",
+        );
+      },
+    );
+
     return () => {
-      void unlistenPromise.then((unlisten) => unlisten());
+      void unlistenPinned.then((unlisten) => unlisten());
+      void unlistenScreenshot.then((unlisten) => unlisten());
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
       }
     };
   }, [showIslandActivity]);
 
-  // Expand the transparent menubar window only while overlays are open so clicks pass through below 34px at rest.
+  // Dynamically expand menubar window to 260px when any dropdown menu is open, restoring to 34px on close.
   useEffect(() => {
     let targetHeight = MENUBAR_BASE_HEIGHT;
     if (openMenu !== null) {
-      targetHeight = 220;
+      targetHeight = MENUBAR_DROPDOWN_HEIGHT;
     } else if (islandExpanded) {
       targetHeight = 148;
     }
@@ -171,6 +199,44 @@ export function MenuBar() {
   };
 
   const menus: Record<MenuKey, MenuItemAction[]> = {
+    MacShell: [
+      {
+        label: "About MacShell",
+        action: () => {
+          setOpenMenu(null);
+          showIslandActivity("MacShell • Windows Desktop Shell", 3500);
+        },
+      },
+      {
+        label: "Show/Hide Widgets",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("toggle_widgets");
+        },
+      },
+      {
+        label: "Show/Hide Dock",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("toggle_dock");
+        },
+      },
+      {
+        label: "Take Screenshot",
+        shortcut: "Region",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("start_screenshot_overlay");
+        },
+      },
+      {
+        label: "Quit MacShell",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("quit_app");
+        },
+      },
+    ],
     File: [
       {
         label: "Open File Explorer",
@@ -185,6 +251,13 @@ export function MenuBar() {
       {
         label: "Open Notepad",
         action: () => launchTarget("notepad.exe"),
+      },
+      {
+        label: "Capture Region Screenshot",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("start_screenshot_overlay");
+        },
       },
     ],
     Edit: [
@@ -207,6 +280,13 @@ export function MenuBar() {
         },
       },
       {
+        label: "Toggle Desktop Widgets",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("toggle_widgets");
+        },
+      },
+      {
         label: "Refresh System Metrics",
         action: () => {
           setOpenMenu(null);
@@ -225,6 +305,13 @@ export function MenuBar() {
         label: "Control Center",
         action: handleToggleControlCenter,
       },
+      {
+        label: "Show/Hide Dock",
+        action: () => {
+          setOpenMenu(null);
+          void invoke("toggle_dock");
+        },
+      },
     ],
     Help: [
       {
@@ -238,8 +325,36 @@ export function MenuBar() {
   };
 
   const menuKeys: MenuKey[] = ["File", "Edit", "View", "Window", "Help"];
-
   const hasOverlays = openMenu !== null || islandExpanded;
+
+  const renderDropdown = (menuKey: MenuKey) => (
+    <AnimatePresence>
+      {openMenu === menuKey && (
+        <motion.div
+          initial={{ opacity: 0, y: -4, scale: 0.98 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: -4, scale: 0.98 }}
+          transition={{ duration: 0.12 }}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="absolute left-0 top-8 z-40 min-w-[215px] rounded-xl border border-white/15 bg-neutral-900/92 p-1.5 shadow-2xl backdrop-blur-2xl"
+        >
+          {menus[menuKey].map((item) => (
+            <button
+              key={item.label}
+              type="button"
+              onClick={item.action}
+              className="flex w-full cursor-pointer items-center justify-between gap-4 rounded-lg px-2.5 py-1.5 text-left text-xs text-white/90 transition-colors hover:bg-[#007AFF] hover:text-white focus:outline-none"
+            >
+              <span>{item.label}</span>
+              {item.shortcut && (
+                <span className="text-[10px] text-white/55">{item.shortcut}</span>
+              )}
+            </button>
+          ))}
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
 
   return (
     <div
@@ -250,6 +365,11 @@ export function MenuBar() {
           setIslandExpanded(false);
         }
       }}
+      onMouseLeave={() => {
+        if (openMenu !== null) {
+          setOpenMenu(null);
+        }
+      }}
     >
       {/* Top 34px Frosted-Glass Menu Bar */}
       <header
@@ -258,17 +378,29 @@ export function MenuBar() {
       >
         {/* Left: MacShell Icon + Active Foreground App + Menus */}
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            aria-label="MacShell"
-            onClick={() => {
-              setOpenMenu(null);
-              showIslandActivity(`Active: ${metrics.active_app_name}`, 2500);
-            }}
-            className="flex cursor-pointer items-center justify-center rounded-md px-1.5 py-1 text-white/95 transition-colors hover:bg-white/15 focus:outline-none"
-          >
-            <Command className="h-3.5 w-3.5" strokeWidth={2.2} />
-          </button>
+          <div className="relative">
+            <button
+              type="button"
+              aria-label="MacShell Menu"
+              onClick={() => {
+                setIslandExpanded(false);
+                setOpenMenu((prev) => (prev === "MacShell" ? null : "MacShell"));
+              }}
+              onMouseEnter={() => {
+                if (openMenu !== null && openMenu !== "MacShell") {
+                  setOpenMenu("MacShell");
+                }
+              }}
+              className={`flex cursor-pointer items-center justify-center rounded-md px-1.5 py-1 transition-colors focus:outline-none ${
+                openMenu === "MacShell"
+                  ? "bg-white/20 text-white"
+                  : "text-white/95 hover:bg-white/15"
+              }`}
+            >
+              <Command className="h-3.5 w-3.5" strokeWidth={2.2} />
+            </button>
+            {renderDropdown("MacShell")}
+          </div>
 
           <span className="max-w-[160px] truncate px-1.5 font-semibold tracking-tight text-white">
             {metrics.active_app_name}
@@ -298,35 +430,7 @@ export function MenuBar() {
                   >
                     {key}
                   </button>
-
-                  <AnimatePresence>
-                    {isSelected && (
-                      <motion.div
-                        initial={{ opacity: 0, y: -4, scale: 0.98 }}
-                        animate={{ opacity: 1, y: 0, scale: 1 }}
-                        exit={{ opacity: 0, y: -4, scale: 0.98 }}
-                        transition={{ duration: 0.12 }}
-                        onMouseDown={(e) => e.stopPropagation()}
-                        className="absolute left-0 top-8 z-40 min-w-[205px] rounded-xl border border-white/15 bg-neutral-900/90 p-1.5 shadow-2xl backdrop-blur-2xl"
-                      >
-                        {menus[key].map((item) => (
-                          <button
-                            key={item.label}
-                            type="button"
-                            onClick={item.action}
-                            className="flex w-full cursor-pointer items-center justify-between gap-4 rounded-lg px-2.5 py-1.5 text-left text-xs text-white/90 transition-colors hover:bg-white/15 hover:text-white focus:outline-none"
-                          >
-                            <span>{item.label}</span>
-                            {item.shortcut && (
-                              <span className="text-[10px] text-white/45">
-                                {item.shortcut}
-                              </span>
-                            )}
-                          </button>
-                        ))}
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
+                  {renderDropdown(key)}
                 </div>
               );
             })}
@@ -440,9 +544,13 @@ export function MenuBar() {
               className="flex flex-col gap-2.5"
             >
               <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
+                <div className="flex min-w-0 items-center gap-2">
                   <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/10 text-emerald-400">
-                    <Sparkles className="h-3.5 w-3.5" />
+                    {islandIcon === "camera" ? (
+                      <Camera className="h-3.5 w-3.5 text-sky-400" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
                   </div>
                   <div className="min-w-0">
                     <div className="truncate text-xs font-semibold text-white">
