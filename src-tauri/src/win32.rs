@@ -1,6 +1,8 @@
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 
 #[cfg(target_os = "windows")]
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -21,19 +23,24 @@ use windows::Win32::Graphics::Gdi::{
 #[cfg(target_os = "windows")]
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 #[cfg(target_os = "windows")]
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+#[cfg(target_os = "windows")]
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 #[cfg(target_os = "windows")]
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, DestroyIcon, EnumChildWindows, EnumWindows, GetClassNameW,
+    BringWindowToTop, DestroyIcon, EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetIconInfo, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, WS_EX_TOOLWINDOW,
+    IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    HICON, ICONINFO, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 
 pub fn spawn_app(path: &str) -> Result<(), String> {
@@ -154,7 +161,48 @@ impl Drop for IconCleanup {
 }
 
 #[cfg(target_os = "windows")]
-fn hicon_to_png_data_url(hicon: HICON) -> Result<String, String> {
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[cfg(target_os = "windows")]
+fn icon_cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("MacShell").join("icon-cache");
+    if !dir.exists() {
+        fs::create_dir_all(&dir).ok()?;
+    }
+    Some(dir)
+}
+
+#[cfg(target_os = "windows")]
+fn icon_cache_file_for_exe(resolved: &Path) -> Option<PathBuf> {
+    let dir = icon_cache_dir()?;
+    let modified_nanos: u128 = fs::metadata(resolved)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let canonical_key = format!(
+        "{}|{}",
+        resolved.to_string_lossy().to_lowercase(),
+        modified_nanos
+    );
+    let hash = fnv1a_64(canonical_key.as_bytes());
+    Some(dir.join(format!("{hash:016x}.png")))
+}
+
+#[cfg(target_os = "windows")]
+fn hicon_to_png_bytes(hicon: HICON) -> Result<Vec<u8>, String> {
     let mut cleanup = IconCleanup {
         hicon,
         hbm_color: HBITMAP::default(),
@@ -257,18 +305,54 @@ fn hicon_to_png_data_url(hicon: HICON) -> Result<String, String> {
         .write_image(&pixels, width, height, ExtendedColorType::Rgba8)
         .map_err(|e| format!("PNG encoding failed: {e}"))?;
 
-    let encoded = BASE64_STANDARD.encode(&png_bytes);
-    Ok(format!("data:image/png;base64,{encoded}"))
+    Ok(png_bytes)
+}
+
+#[cfg(target_os = "windows")]
+struct IconComGuard {
+    should_uninit: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl IconComGuard {
+    fn init() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for IconComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 #[tauri::command]
 pub fn get_exe_icon(path: String) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
+        let _com = IconComGuard::init();
         let resolved = resolve_exe_path(&path)
             .ok_or_else(|| format!("Executable path could not be resolved for '{path}'"))?;
-        let wide_path = to_wide_null(&resolved.to_string_lossy());
 
+        let cache_file = icon_cache_file_for_exe(&resolved);
+        if let Some(ref cache_path) = cache_file {
+            if cache_path.is_file() {
+                if let Ok(cached_png) = fs::read(cache_path) {
+                    if !cached_png.is_empty() {
+                        let encoded = BASE64_STANDARD.encode(&cached_png);
+                        return Ok(format!("data:image/png;base64,{encoded}"));
+                    }
+                }
+            }
+        }
+
+        let wide_path = to_wide_null(&resolved.to_string_lossy());
         let mut shfi = SHFILEINFOW::default();
         let res = unsafe {
             SHGetFileInfoW(
@@ -284,7 +368,13 @@ pub fn get_exe_icon(path: String) -> Result<String, String> {
             return Err(format!("SHGetFileInfoW failed for '{}'", resolved.display()));
         }
 
-        hicon_to_png_data_url(shfi.hIcon)
+        let png_bytes = hicon_to_png_bytes(shfi.hIcon)?;
+        if let Some(ref cache_path) = cache_file {
+            let _ = fs::write(cache_path, &png_bytes);
+        }
+
+        let encoded = BASE64_STANDARD.encode(&png_bytes);
+        Ok(format!("data:image/png;base64,{encoded}"))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -821,15 +911,202 @@ pub(crate) fn capture_window_snapshot_data_url(
     Ok(format!("data:image/png;base64,{b64}"))
 }
 
+#[cfg(target_os = "windows")]
+struct ClampWindowsState {
+    primary_x: i32,
+    primary_y: i32,
+    primary_w: i32,
+    primary_h: i32,
+    min_top_y: i32,
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn clamp_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !is_app_window(hwnd)
+        || unsafe { IsIconic(hwnd) }.as_bool()
+        || unsafe { IsZoomed(hwnd) }.as_bool()
+    {
+        return BOOL(1);
+    }
+
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    if (style & WS_CAPTION.0) != WS_CAPTION.0 {
+        return BOOL(1);
+    }
+
+    if let Some(exe_name) = resolve_window_exe(hwnd) {
+        if exe_name.eq_ignore_ascii_case("macshell.exe") {
+            return BOOL(1);
+        }
+        if exe_name == "explorer.exe" {
+            let class_name = get_window_class(hwnd);
+            if matches!(
+                class_name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return BOOL(1);
+            }
+        }
+    }
+
+    let state = unsafe { &*(lparam.0 as *const ClampWindowsState) };
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return BOOL(1);
+    }
+
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 || (w >= state.primary_w && h >= state.primary_h) {
+        return BOOL(1);
+    }
+
+    let center_x = rect.left + w / 2;
+    let on_primary_x = center_x >= state.primary_x && center_x < state.primary_x + state.primary_w;
+    if on_primary_x && rect.top >= state.primary_y - 32 && rect.top < state.min_top_y {
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                state.min_top_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    BOOL(1)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn clamp_windows_below_menubar(
+    primary_x: i32,
+    primary_y: i32,
+    primary_w: i32,
+    primary_h: i32,
+    min_top_y: i32,
+) {
+    // Do not fight the user while they are actively dragging a window.
+    let lbutton_down = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
+    if lbutton_down {
+        return;
+    }
+
+    let state = ClampWindowsState {
+        primary_x,
+        primary_y,
+        primary_w,
+        primary_h,
+        min_top_y,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(clamp_window_proc),
+            LPARAM(&state as *const ClampWindowsState as isize),
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct OverlapSearchState {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    overlaps: bool,
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn check_overlap_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !is_app_window(hwnd) || unsafe { IsIconic(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+
+    if let Some(exe_name) = resolve_window_exe(hwnd) {
+        if exe_name.eq_ignore_ascii_case("macshell.exe") {
+            return BOOL(1);
+        }
+        if exe_name == "explorer.exe" {
+            let class_name = get_window_class(hwnd);
+            if matches!(
+                class_name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return BOOL(1);
+            }
+        }
+    }
+
+    let state = unsafe { &mut *(lparam.0 as *mut OverlapSearchState) };
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return BOOL(1);
+    }
+
+    let intersects = rect.left < state.right
+        && rect.right > state.left
+        && rect.top < state.bottom
+        && rect.bottom > state.top;
+    if intersects {
+        state.overlaps = true;
+        return BOOL(0);
+    }
+
+    BOOL(1)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn has_window_overlapping_rect(left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    let mut state = OverlapSearchState {
+        left,
+        top,
+        right,
+        bottom,
+        overlaps: false,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(check_overlap_proc),
+            LPARAM(&mut state as *mut OverlapSearchState as isize),
+        );
+    }
+    state.overlaps
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn get_cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    Some((pt.x, pt.y))
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
 
     #[test]
-    fn extracts_notepad_icon_as_png_data_url() {
+    fn extracts_and_caches_notepad_icon_on_disk() {
+        let resolved = resolve_exe_path("notepad.exe").expect("resolve notepad.exe");
+        let cache_file = icon_cache_file_for_exe(&resolved).expect("cache path");
         let data_url = get_exe_icon("notepad.exe".to_string()).expect("notepad.exe icon");
         assert!(data_url.starts_with("data:image/png;base64,"));
         assert!(data_url.len() > 100);
+        assert!(cache_file.is_file());
+
+        // Second call should read seamlessly from disk cache.
+        let cached_url = get_exe_icon("notepad.exe".to_string()).expect("cached icon");
+        assert_eq!(data_url, cached_url);
+    }
+
+    #[test]
+    fn extracts_settings_icon_when_available() {
+        let settings_path = Path::new(r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe");
+        if settings_path.is_file() {
+            let data_url = get_exe_icon("ms-settings:".to_string()).expect("settings icon");
+            assert!(data_url.starts_with("data:image/png;base64,"));
+        }
     }
 
     #[test]

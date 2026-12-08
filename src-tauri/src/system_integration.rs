@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use tauri::{AppHandle, Manager};
 
 #[cfg(target_os = "windows")]
 use windows::core::PCWSTR;
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -17,15 +17,37 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
 };
+#[cfg(target_os = "windows")]
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg(target_os = "windows")]
+pub const APPBAR_CALLBACK_MSG: u32 = WM_APP + 101;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Preferences {
-    reserve_menubar_space: bool,
+pub struct Preferences {
+    #[serde(default = "default_true")]
+    pub reserve_menubar_space: bool,
+    #[serde(default = "default_true")]
+    pub smart_auto_hide_dock: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            reserve_menubar_space: true,
+            smart_auto_hide_dock: true,
+        }
+    }
 }
 
 static APPBAR_REGISTERED: AtomicBool = AtomicBool::new(false);
-static APPBAR_HWND_RAW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static APPBAR_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static UPDATING_APPBAR: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "windows")]
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -156,32 +178,50 @@ fn preferences_file(app: &AppHandle) -> Option<PathBuf> {
     Some(dir.join("preferences.json"))
 }
 
-pub fn load_reserve_menubar_pref(app: &AppHandle) -> bool {
+pub fn load_preferences(app: &AppHandle) -> Preferences {
     let Some(path) = preferences_file(app) else {
-        return false;
+        return Preferences::default();
     };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return false;
+    let Ok(raw) = fs::read_to_string(&path) else {
+        let defaults = Preferences::default();
+        save_preferences(app, &defaults);
+        return defaults;
     };
-    serde_json::from_str::<Preferences>(&raw)
-        .map(|p| p.reserve_menubar_space)
-        .unwrap_or(false)
+    serde_json::from_str::<Preferences>(&raw).unwrap_or_default()
 }
 
-fn save_reserve_menubar_pref(app: &AppHandle, reserve: bool) {
+pub fn save_preferences(app: &AppHandle, prefs: &Preferences) {
     let Some(path) = preferences_file(app) else {
         return;
     };
-    let prefs = Preferences {
-        reserve_menubar_space: reserve,
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&prefs) {
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
         let _ = fs::write(path, json);
     }
 }
 
+pub fn load_reserve_menubar_pref(app: &AppHandle) -> bool {
+    load_preferences(app).reserve_menubar_space
+}
+
+pub fn load_smart_auto_hide_pref(app: &AppHandle) -> bool {
+    load_preferences(app).smart_auto_hide_dock
+}
+
+pub fn set_smart_auto_hide_pref(app: &AppHandle, enabled: bool) -> bool {
+    let mut prefs = load_preferences(app);
+    prefs.smart_auto_hide_dock = enabled;
+    save_preferences(app, &prefs);
+    enabled
+}
+
+pub fn is_updating_appbar() -> bool {
+    UPDATING_APPBAR.load(Ordering::SeqCst)
+}
+
 pub fn set_appbar_reservation(app: &AppHandle, enabled: bool) -> bool {
-    save_reserve_menubar_pref(app, enabled);
+    let mut prefs = load_preferences(app);
+    prefs.reserve_menubar_space = enabled;
+    save_preferences(app, &prefs);
 
     #[cfg(target_os = "windows")]
     {
@@ -206,10 +246,12 @@ pub fn set_appbar_reservation(app: &AppHandle, enabled: bool) -> bool {
             let size = monitor.size();
             let bar_h = (34.0 * sf).round() as i32;
 
+            UPDATING_APPBAR.store(true, Ordering::SeqCst);
+
             let mut abd = APPBARDATA {
                 cbSize: std::mem::size_of::<APPBARDATA>() as u32,
                 hWnd: HWND(hwnd.0),
-                uCallbackMessage: 0,
+                uCallbackMessage: APPBAR_CALLBACK_MSG,
                 uEdge: ABE_TOP,
                 rc: RECT {
                     left: pos.x,
@@ -217,7 +259,7 @@ pub fn set_appbar_reservation(app: &AppHandle, enabled: bool) -> bool {
                     right: pos.x + size.width as i32,
                     bottom: pos.y + bar_h,
                 },
-                lParam: windows::Win32::Foundation::LPARAM(0),
+                lParam: LPARAM(0),
             };
 
             if !APPBAR_REGISTERED.swap(true, Ordering::SeqCst) {
@@ -228,6 +270,8 @@ pub fn set_appbar_reservation(app: &AppHandle, enabled: bool) -> bool {
             unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut abd) };
             abd.rc.bottom = abd.rc.top + bar_h;
             unsafe { SHAppBarMessage(ABM_SETPOS, &mut abd) };
+
+            UPDATING_APPBAR.store(false, Ordering::SeqCst);
             true
         } else {
             cleanup_appbar();

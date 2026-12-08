@@ -288,6 +288,7 @@ export function Dock() {
   const [iconsByPath, setIconsByPath] = useState<Record<string, string>>({});
   const [runningApps, setRunningApps] = useState<Set<string>>(() => new Set());
   const [contextMenuPath, setContextMenuPath] = useState<string | null>(null);
+  const [isAutoHidden, setIsAutoHidden] = useState(false);
   const attemptedIconsRef = useRef<Set<string>>(new Set());
 
   const syncRunningApps = useCallback(async () => {
@@ -315,7 +316,7 @@ export function Dock() {
 
     void loadPinnedApps();
 
-    const unlistenPromise = listen<PinnedAppRecord[]>(
+    const unlistenPinnedPromise = listen<PinnedAppRecord[]>(
       "pinned-apps-updated",
       (event) => {
         if (!cancelled) {
@@ -324,11 +325,25 @@ export function Dock() {
       },
     );
 
+    const unlistenAutoHidePromise = listen<boolean>(
+      "dock-autohide-changed",
+      (event) => {
+        if (!cancelled) {
+          setIsAutoHidden(event.payload);
+          if (event.payload) {
+            setContextMenuPath(null);
+            mouseX.set(Infinity);
+          }
+        }
+      },
+    );
+
     return () => {
       cancelled = true;
-      void unlistenPromise.then((unlisten) => unlisten());
+      void unlistenPinnedPromise.then((unlisten) => unlisten());
+      void unlistenAutoHidePromise.then((unlisten) => unlisten());
     };
-  }, []);
+  }, [mouseX]);
 
   useEffect(() => {
     let cancelled = false;
@@ -465,11 +480,27 @@ export function Dock() {
     }
   }
 
+  useEffect(() => {
+    void invoke("set_dock_menu_open", { open: contextMenuPath !== null }).catch(
+      () => {},
+    );
+  }, [contextMenuPath]);
+
   return (
-    <div className="flex h-full w-full items-end justify-center pb-2">
-      <nav
+    <div className="flex h-full w-full items-end justify-center overflow-hidden pb-2">
+      <motion.nav
         aria-label="Application Dock"
-        onMouseMove={(e) => mouseX.set(e.clientX)}
+        initial={false}
+        animate={{
+          y: isAutoHidden ? 112 : 0,
+          opacity: isAutoHidden ? 0 : 1,
+        }}
+        transition={{ type: "spring", stiffness: 360, damping: 32 }}
+        onMouseMove={(e) => {
+          if (!isAutoHidden) {
+            mouseX.set(e.clientX);
+          }
+        }}
         onMouseLeave={() => mouseX.set(Infinity)}
         className="backdrop-blur-xl bg-white/15 border border-white/20 rounded-2xl flex h-[58px] items-end gap-2.5 px-3 pt-1.5 pb-1 shadow-[0_8px_32px_rgba(0,0,0,0.3)]"
       >
@@ -517,7 +548,7 @@ export function Dock() {
           mouseX={mouseX}
           onClick={handlePinApp}
         />
-      </nav>
+      </motion.nav>
     </div>
   );
 }
